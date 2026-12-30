@@ -1,12 +1,6 @@
 
 #import <UIKit/UIKit.h>
 
-void write_error(const char *error);
-
-#define CHECK_NAN(NUM, STR)\
-    if(isnan(NUM))\
-        return luaL_error(L, STR" is NaN. It is either too large or is imaginary")
-
 typedef NS_OPTIONS(NSUInteger, SBIconViewCrossfadeOptions) {
     SBIconViewCrossfadeOptionMasksCorners = 1 << 0,
     SBIconViewCrossfadeOptionPerformsTrueCrossfade = 1 << 1,
@@ -15,7 +9,9 @@ typedef NS_OPTIONS(NSUInteger, SBIconViewCrossfadeOptions) {
 };
 
 typedef NS_CLOSED_ENUM(NSInteger, SBIconVisibilityHandling) {
+    /// Whole pages.
     SBIconVisibilityHandlingNone = 0,
+    /// Only the columns on screen.
     SBIconVisibilityHandlingDefault = 1,
     SBIconVisibilityHandlingLibraryPod = 2,
 };
@@ -24,6 +20,10 @@ typedef struct SBIconCoordinate {
     NSUInteger first;
     NSUInteger second;
 } SBIconCoordinate;
+
+@interface UIView (CylinderPrivate)
++ (BOOL)_isInAnimationBlock API_AVAILABLE(ios(7.0));
+@end
 
 @interface SBIcon : NSObject
 @property (nonatomic,copy,readonly) NSString * displayName; 
@@ -59,12 +59,27 @@ NS_CLASS_AVAILABLE_IOS(4_0) @interface SBIconListView : UIView
 @end
 
 NS_CLASS_AVAILABLE_IOS(4_0) @interface SBFolderView : UIView
+@property (nonatomic, readonly) UIScrollView *scrollView;
 - (void)getLeadingVisiblePageIndex:(NSInteger *)leadingPageIndex
          trailingVisiblePageIndex:(NSInteger *)trailingPageIndex API_AVAILABLE(ios(14.0));
 - (SBIconListView *)iconListViewForPageIndex:(NSInteger)pageIndex API_AVAILABLE(ios(14.0));
 - (CGPoint)_scrollOffsetForPageAtIndex:(NSInteger)pageIndex API_AVAILABLE(ios(7.0));
 - (BOOL)isScrolling API_AVAILABLE(ios(5.0));
 - (void)_addScrollingCompletionBlock:(dispatch_block_t)completion API_AVAILABLE(ios(11.0));
+/// Which icons of the pages in view SpringBoard keeps built, and how far beyond the screen it counts a page as in view.
 - (SBIconVisibilityHandling)iconVisibilityHandling API_AVAILABLE(ios(13.0));
-- (void)performWhenScrollingEndsUsingBlock:(dispatch_block_t)completion API_AVAILABLE(ios(11.0));
+- (CGFloat)additionalScrollWidthToKeepVisibleInOneDirection API_AVAILABLE(ios(13.0));
+/// Page indices of the first and last icon list; the Today view and App Library pages lie outside them.
+- (NSInteger)firstIconPageIndex API_AVAILABLE(ios(13.0));
+- (NSInteger)lastIconPageIndex API_AVAILABLE(ios(13.0));
+@end
+
+/// Zooms an open folder's view into or out of its icon. The folder view follows the icon's page through
+/// a CAMatchMoveAnimation, which `_setupMatchMoveAnimation` adds and `_cleanupAnimation` removes.
+@interface SBFolderIconZoomAnimator : NSObject
+/// Declared as an SBFolderIconView before iOS 13.
+@property (nonatomic, readonly) SBIconView *targetIconView API_AVAILABLE(ios(11.0));
+@property (nonatomic, readonly) UIView *defaultTargetIconContainerView API_AVAILABLE(ios(11.0));
+- (void)_setupMatchMoveAnimation API_AVAILABLE(ios(12.0));
+- (void)_cleanupAnimation API_AVAILABLE(ios(11.0));
 @end

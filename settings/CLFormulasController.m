@@ -1,331 +1,162 @@
-#import "../Defines.h"
 #import "CLFormulasController.h"
+#import "../Defines.h"
+#import "CylinderSettings.h"
 
-#define ADD_SECTION 0
-#define FORMULA_SECTION 1
+enum {
+    AddSection,
+    FormulaSection,
+    SectionCount,
+};
 
-
-@interface PSViewController(Private)
--(void)viewWillAppear:(BOOL)animated;
--(CGFloat)tableView:(UITableView *)tableView heightForRowAtIndexPath:(NSIndexPath *)indexPath;
-@end
-
-
-@implementation CLFormulasController
-@synthesize formulas=_formulas,selectedFormula=_selectedFormula, editButton=_editButton;
-
-- (instancetype)init
-{
-	if (self = [super init])
-    {
-		_tableView = [[UITableView alloc] initWithFrame:CGRectMake(0, 0, self.view.frame.size.width, self.view.frame.size.height) style:UITableViewStyleGrouped];
-        _tableView.dataSource = self;
-        _tableView.delegate = self;
-        //_tableView.allowsSelection = true;
-        //_tableView.allowsSelectionDuringEditing = true;
-
-        /*
-			[_tableView setAllowsMultipleSelection:NO];
-			[_tableView setAllowsSelectionDuringEditing:YES];
-			[_tableView setAllowsMultipleSelectionDuringEditing:YES];
-        */
-
-		if ([self respondsToSelector:@selector(setView:)])
-			[self performSelectorOnMainThread:@selector(setView:) withObject:_tableView waitUntilDone:YES];	
-
-        UILabel *titleLabel = [[UILabel alloc] initWithFrame:CGRectMake(0,0,10,10)];
-        titleLabel.font = [UIFont boldSystemFontOfSize:17];
-        titleLabel.text = @"Formulas";
-        titleLabel.translatesAutoresizingMaskIntoConstraints = NO;
-        self.navigationItem.titleView = [UIView new];
-        [self.navigationItem.titleView addSubview:titleLabel];
-
-        [NSLayoutConstraint activateConstraints:@[
-            [titleLabel.topAnchor constraintEqualToAnchor:self.navigationItem.titleView.topAnchor],
-            [titleLabel.leadingAnchor constraintEqualToAnchor:self.navigationItem.titleView.leadingAnchor],
-            [titleLabel.trailingAnchor constraintEqualToAnchor:self.navigationItem.titleView.trailingAnchor],
-            [titleLabel.bottomAnchor constraintEqualToAnchor:self.navigationItem.titleView.bottomAnchor],
-        ]];
-
-        self.editButton = [[UIBarButtonItem alloc] initWithTitle:@"Edit" style:UIBarButtonItemStylePlain target:self action:@selector(editButtonPressed:)];
-
-        self.navigationItem.rightBarButtonItem = self.editButton;
-	}
-	return self;
+@implementation CLFormulasController {
+    UITableView *_tableView;
+    NSArray<NSString *> *_names;
 }
 
-- (void)refreshList
+- (void)loadView
 {
-    CylinderSettingsListController *ctrl = (CylinderSettingsListController*)self.parentController;
-
-    NSDictionary *formulas = [ctrl.settings objectForKey:PrefsFormulaKey];
-    if(!formulas || ![formulas isKindOfClass:NSDictionary.class])
-    {
-        self.formulas = [NSMutableDictionary dictionary];
-    }
-    else
-    {
-        self.formulas = formulas.mutableCopy;
-        /*
-        self.formulas = [NSMutableDictionary dictionaryWithCapacity:formulas.count];
-        for(NSString *key in formulas)
-        {
-            NSArray *effectDicts = [formulas objectForKey:key];
-            NSMutableArray *effects = [NSMutableArray arrayWithCapacity:effectDicts.count];
-            for(NSDictionary *effectDict in effectDicts)
-            {
-                NSString *dir = [effectDict objectForKey:PrefsEffectDirKey];
-                NSString *name = [effectDict objectForKey:PrefsEffectKey];
-
-                if(dir && name)
-                {
-                    NSString *path = [[kEffectsDirectory stringByAppendingPathComponent:dir] stringByAppendingPathComponent:name];
-                    CLEffect *effect = [CLEffect effectWithPath:path];
-                    if(effect)
-                        [effects addObject:effectDict];
-                }
-            }
-            [self.formulas setObject:effects forKey:key];
-        }
-        */
-    }
-
-    self.selectedFormula = [ctrl.settings objectForKey:PrefsSelectedFormulaKey];
+    self.view = _tableView = CLSettingsTableView(self);
 }
 
--(void)showAlertWithText:(NSString *)text
+- (void)viewDidLoad
 {
-    UIAlertController *alert = [UIAlertController alertControllerWithTitle: nil message: text preferredStyle:UIAlertControllerStyleAlert];
+    [super viewDidLoad];
+    self.navigationItem.title = LOCALIZE(@"FORMULAS", @"Formulas");
+    self.navigationItem.rightBarButtonItem = self.editButtonItem;
+    [self loadNames];
+}
 
-    UIAlertAction *create = [UIAlertAction actionWithTitle: LOCALIZE(@"CREATE_FORMULA", @"Create Formula") style: UIAlertActionStyleDefault handler:^(UIAlertAction *action){
-        NSString *name = alert.textFields.firstObject.text;
-                    
-        if(name.length == 0)
-        {
-            [self showAlertWithText:@"You didn't type anything."];
-        }
-        else if([self.formulas objectForKey:name])
-        {
-            UIAlertController *sameNameAlert = [UIAlertController alertControllerWithTitle:nil message:LOCALIZE(@"FORMULA_ALREADY_EXISTS", @"A formula with that name already exists.") preferredStyle:UIAlertControllerStyleAlert];
-            UIAlertAction *overWrite = [UIAlertAction actionWithTitle: LOCALIZE(@"OVERWRITE_IT", @"Overwrite it") style: UIAlertActionStyleDestructive handler:^(UIAlertAction *action){
-                NSString *_theFormulaName = alert.textFields.firstObject.text;
-                if(name.length == 0)
-                {
-                    [self showAlertWithText:@"You didn't type anything."];
-                }
-                else {
-                    [self createFormulaWithName:_theFormulaName];
-                    _theFormulaName = nil;
-                }
-            }];
+- (void)setEditing:(BOOL)editing animated:(BOOL)animated
+{
+    [super setEditing:editing animated:animated];
+    [_tableView setEditing:editing animated:animated];
+}
 
-            UIAlertAction *cancelOverwrite = [UIAlertAction actionWithTitle:LOCALIZE(@"CANCEL", @"Cancel") style:UIAlertActionStyleCancel handler: nil];
+- (CylinderSettingsListController *)settingsController
+{
+    return (CylinderSettingsListController *)self.parentController;
+}
 
-            [sameNameAlert addAction:cancelOverwrite];
-            [sameNameAlert addAction:overWrite];
-            [self presentViewController:sameNameAlert animated:YES completion:nil];
-        }
-        else
-        {
-            [self createFormulaWithName:name];
-        }
+- (void)loadNames
+{
+    _names = [self.settingsController.formulas.allKeys sortedArrayUsingSelector:@selector(localizedStandardCompare:)];
+}
+
+#pragma mark - Creating
+
+- (void)askForName
+{
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:nil
+        message:LOCALIZE(@"CREATE_FORMULA_INFO", @"The new formula will have whatever effects you have enabled right now.")
+        preferredStyle:UIAlertControllerStyleAlert];
+    [alert addTextFieldWithConfigurationHandler:^(UITextField *field) {
+        field.placeholder = LOCALIZE(@"FORMULA_NAME", @"Formula name");
     }];
 
-    UIAlertAction *cancel = [UIAlertAction actionWithTitle:LOCALIZE(@"CANCEL", @"Cancel") style:UIAlertActionStyleCancel handler: nil];
-
-    [alert addTextFieldWithConfigurationHandler:^(UITextField *textField) {
-        textField.placeholder = LOCALIZE(@"FORMULA_NAME", @"Formula name");
-    }];
-
-    [alert addAction:create];
-    [alert addAction:cancel];
-
+    __weak UIAlertController *weakAlert = alert;
+    [alert addAction:[UIAlertAction actionWithTitle:LOCALIZE(@"CREATE_FORMULA", @"Create Formula") style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+        NSString *name = weakAlert.textFields.firstObject.text;
+        if (self.settingsController.formulas[name]) [self askToOverwrite:name];
+        else if (name.length) [self createFormulaWithName:name];
+    }]];
+    [alert addAction:[UIAlertAction actionWithTitle:LOCALIZE(@"CANCEL", @"Cancel") style:UIAlertActionStyleCancel handler:nil]];
     [self presentViewController:alert animated:YES completion:nil];
 }
 
--(void)createFormulaWithName:(NSString *)name
+- (void)askToOverwrite:(NSString *)name
 {
-    CylinderSettingsListController *ctrl = (CylinderSettingsListController*)self.parentController;
-    NSArray *effects = [ctrl.settings objectForKey:PrefsEffectKey];
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:nil
+        message:LOCALIZE(@"FORMULA_ALREADY_EXISTS", @"A formula with that name already exists.") preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:LOCALIZE(@"OVERWRITE_IT", @"Overwrite it") style:UIAlertActionStyleDestructive handler:^(UIAlertAction *action) {
+        [self createFormulaWithName:name];
+    }]];
+    [alert addAction:[UIAlertAction actionWithTitle:LOCALIZE(@"CANCEL", @"Cancel") style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
 
-    if(!effects)
-    {
-        [self showAlertWithText:@"IT DIDN'T WORK!"];
-        return;
-    }
-
-    [self.formulas setObject:effects forKey:name];
-    self.selectedFormula = name;
-    [self updateSettings];
+- (void)createFormulaWithName:(NSString *)name
+{
+    CylinderSettingsListController *controller = self.settingsController;
+    NSMutableDictionary *formulas = [controller.formulas mutableCopy];
+    formulas[name] = controller.effects;
+    controller.formulas = formulas;
+    controller.selectedFormula = name;
+    [self loadNames];
     [_tableView reloadData];
 }
 
-- (void)editButtonPressed:(id)sender
+- (void)explainNoEffects
 {
-    if(_tableView.editing)
-    {
-        [_tableView setEditing:false animated:true];
-        self.editButton.title = @"Edit";
-    }
-    else
-    {
-        [_tableView setEditing:true animated:true];
-        self.editButton.title = @"Done";
-    }
-
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:LOCALIZE(@"NO_EFFECTS_ENABLED_TITLE", @"You have no effects enabled!")
+        message:LOCALIZE(@"NO_EFFECTS_ENABLED_DESC", @"Go back to the effects list, enable some effects, then come back here and create a new formula.")
+        preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:LOCALIZE(@"NO_EFFECTS_ENABLED_OK", @"Aight cool") style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:alert animated:YES completion:nil];
 }
 
-- (void)viewWillAppear:(BOOL)animated
-{
-    if(!_initialized)
-    {
-        [self refreshList];
-        _initialized = true;
-    }
-    [super viewWillAppear:animated];
-    //_tableView.editing = true;
+#pragma mark - Table
 
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView
+{
+    return SectionCount;
 }
 
-- (id)view
+- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section
 {
-    return _tableView;
+    return section == AddSection ? 1 : _names.count;
 }
 
-/* UITableViewDelegate / UITableViewDataSource Methods {{{ */
-- (NSInteger) numberOfSectionsInTableView:(UITableView *)tableView
-{
-    return 2;
-}
-
--(NSString *)keyForIndex:(int)index
-{
-    int i = 0;
-    for(NSString *key in self.formulas)
-    {
-        if(i == index) return key;
-        i++;
-    }
-    return nil;
-}
-
--(NSUInteger)indexForKey:(NSString *)key
-{
-    NSUInteger i = 0;
-    for(NSString *k in self.formulas)
-    {
-        if([k isEqualToString:key]) return i;
-        i++;
-    }
-    return NSNotFound;
-}
-
-
-- (NSInteger) tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section
-{
-    if(section == ADD_SECTION)
-        return 1;
-        
-    return self.formulas.count;
-}
-
-// Override to support conditional editing of the table view.
 - (BOOL)tableView:(UITableView *)tableView canEditRowAtIndexPath:(NSIndexPath *)indexPath
 {
-    if(indexPath.section == ADD_SECTION) return false;
-    // Return NO if you do not want the specified item to be editable.
-    return true;
+    return indexPath.section == FormulaSection;
 }
 
-
--(id)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath
+- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath
 {
-    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"EffectCell"];
-    if (!cell)
-    {
-        cell = [UITableViewCell.alloc initWithStyle:UITableViewCellStyleDefault reuseIdentifier:@"EffectCell"];
-        cell.textLabel.adjustsFontSizeToFitWidth = true;
-        //cell.editing = true;
-        //cell.shouldIndentWhileEditing = false;
+    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"Formula"];
+    if (!cell) {
+        cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:@"Formula"];
+        cell.textLabel.adjustsFontSizeToFitWidth = YES;
     }
-    cell.accessoryType = UITableViewCellAccessoryNone;
-    cell.selected = false;
 
-    if(indexPath.section == ADD_SECTION)
-    {
+    if (indexPath.section == AddSection) {
         cell.textLabel.text = LOCALIZE(@"CREATE_NEW_FORMULA", @"Create new formula");
-        cell.imageView.image = [UIImage imageNamed:@"plus" inBundle:[NSBundle bundleForClass:self.class] compatibleWithTraitCollection:nil];
-
-    }
-    else if(indexPath.section == FORMULA_SECTION)
-    {
-        NSString *name = [self keyForIndex:indexPath.row];
-        BOOL selected = [name isEqualToString:self.selectedFormula];
+        UIImage *plus = [UIImage imageNamed:@"plus" inBundle:[NSBundle bundleForClass:self.class] compatibleWithTraitCollection:nil];
+        cell.imageView.image = [plus imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
+        cell.accessoryType = UITableViewCellAccessoryNone;
+    } else {
+        NSString *name = _names[indexPath.row];
+        BOOL selected = [name isEqualToString:self.settingsController.selectedFormula];
         cell.textLabel.text = name;
-        if(selected)
-            cell.accessoryType = UITableViewCellAccessoryCheckmark;
         cell.imageView.image = nil;
+        cell.accessoryType = selected ? UITableViewCellAccessoryCheckmark : UITableViewCellAccessoryNone;
     }
-
     return cell;
 }
 
--(void)tableView:(UITableView *)tableView commitEditingStyle:(UITableViewCellEditingStyle)editingStyle forRowAtIndexPath:(NSIndexPath *)indexPath
+- (void)tableView:(UITableView *)tableView commitEditingStyle:(UITableViewCellEditingStyle)style forRowAtIndexPath:(NSIndexPath *)indexPath
 {
-    if (editingStyle == UITableViewCellEditingStyleDelete)
-    {
-        NSString *key = [self keyForIndex:indexPath.row];
-        [self.formulas removeObjectForKey:key];
-        [tableView deleteRowsAtIndexPaths:[NSArray arrayWithObject:indexPath] withRowAnimation:UITableViewRowAnimationAutomatic];
-        [self updateSettings];
-    }
+    CylinderSettingsListController *controller = self.settingsController;
+    NSString *name = _names[indexPath.row];
+    NSMutableDictionary *formulas = [controller.formulas mutableCopy];
+    [formulas removeObjectForKey:name];
+    controller.formulas = formulas;
+    if ([controller.selectedFormula isEqualToString:name]) controller.selectedFormula = nil;
+    [self loadNames];
+    [tableView deleteRowsAtIndexPaths:@[indexPath] withRowAnimation:UITableViewRowAnimationAutomatic];
 }
 
--(void) tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath
+- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath
 {
-    if(indexPath.section == ADD_SECTION)
-    {
-        CylinderSettingsListController *ctrl = (CylinderSettingsListController*)self.parentController;
-
-        NSDictionary *effects = [ctrl.settings objectForKey:PrefsEffectKey];
-
-        if(effects.count == 0)
-        {
-            UIAlertController *alert = [UIAlertController alertControllerWithTitle:LOCALIZE(@"NO_EFFECTS_ENABLED_TITLE", @"You have no effects enabled!") message:LOCALIZE(@"NO_EFFECTS_ENABLED_DESC", @"Go back to the effects list, enable some effects, then come back here and create a new formula.") preferredStyle:UIAlertControllerStyleAlert];
-            UIAlertAction* cancelButton = [UIAlertAction actionWithTitle:LOCALIZE(@"NO_EFFECTS_ENABLED_OK", @"Aight cool") style:UIAlertActionStyleCancel handler:^(UIAlertAction * action) {}];
-            [alert addAction:cancelButton];
-            [self presentViewController:alert animated:YES completion:nil];
-        }
-        else
-        {
-            [self showAlertWithText:LOCALIZE(@"CREATE_FORMULA_INFO", @"The new formula will have whatever effects you have enabled right now.")];
-        }
+    [tableView deselectRowAtIndexPath:indexPath animated:YES];
+    if (indexPath.section == FormulaSection) {
+        self.settingsController.selectedFormula = _names[indexPath.row];
+        [tableView reloadData];
+    } else if (self.settingsController.effects.count) {
+        [self askForName];
+    } else {
+        [self explainNoEffects];
     }
-    else if(indexPath.section == FORMULA_SECTION)
-    {
-        if(self.selectedFormula)
-        {
-            int index = [self indexForKey:self.selectedFormula];
-            UITableViewCell *cell = [_tableView cellForRowAtIndexPath:[NSIndexPath indexPathForRow:index inSection:FORMULA_SECTION]];
-            cell.accessoryType = UITableViewCellAccessoryNone;
-        }
-
-        self.selectedFormula = [self keyForIndex:indexPath.row];
-        UITableViewCell *cell = [_tableView cellForRowAtIndexPath:indexPath];
-        cell.accessoryType = UITableViewCellAccessoryCheckmark;
-
-        [self updateSettings];
-    }
-    [tableView deselectRowAtIndexPath:indexPath animated:true];
-}
-
--(void)updateSettings
-{
-    // make the title changes
-    CylinderSettingsListController *ctrl = (CylinderSettingsListController*)self.parentController;
-    ctrl.formulas = self.formulas;
-    ctrl.selectedFormula = self.selectedFormula;
-    [ctrl writeSettings];
 }
 
 @end

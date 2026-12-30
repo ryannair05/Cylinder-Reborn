@@ -7,16 +7,22 @@
 
 #import <objc/runtime.h>
 
-/// Only one foreground folder can be swiped at a time; the generation rejects a completion from an invalidated session.
+/// Only one foreground folder can be swiped at a time. The session number rejects callbacks of an earlier session.
 static __weak SBFolderView *CylinderActiveFolderView;
+static __weak UIScrollView *CylinderActiveScrollView;
+static NSUInteger CylinderSession;
 static uint32_t CylinderRandomSeed;
-static NSUInteger CylinderCleanupGeneration;
 static NSUInteger CylinderFrameGeneration;
-static BOOL CylinderIdleCheckPending;
+/// Every effect pass, from a scroll frame or a re-apply. Scroll frames alone keep a session alive.
+static NSUInteger CylinderPassGeneration;
+/// SpringBoard undid part of the effect after the last pass.
+static BOOL CylinderReapplyRequested;
+/// The session that has a re-apply waiting for the end of the current transaction, or 0.
+static NSUInteger CylinderReapplySession;
 
 void CylinderFinishActiveFolderScroll(void)
 {
-    CylinderCleanupGeneration += 1;
+    CylinderSession += 1;
     CylinderActiveFolderView = nil;
 
     NSMutableArray<SBIconListView *> *pages = [NSMutableArray array];
@@ -26,28 +32,20 @@ void CylinderFinishActiveFolderScroll(void)
     CylinderTransitionPagesRestored();
 }
 
-static void CylinderScheduleIdleCheck(SBFolderView *folderView, NSUInteger session)
+/// Ends the session once no scroll frame arrived for 100 ms, unless SpringBoard still says it is scrolling.
+static void CylinderScheduleIdleCheck(NSUInteger session)
 {
-    if (CylinderIdleCheckPending) return;
-    CylinderIdleCheckPending = YES;
-
     NSUInteger frame = CylinderFrameGeneration;
-    __weak SBFolderView *weakFolderView = folderView;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(100 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-        CylinderIdleCheckPending = NO;
-        SBFolderView *strongFolderView = weakFolderView;
-        if (!strongFolderView || CylinderActiveFolderView != strongFolderView) return;
-        if (CylinderCleanupGeneration != session) return;
-
-        if (CylinderFrameGeneration != frame || [strongFolderView isScrolling]) {
-            CylinderScheduleIdleCheck(strongFolderView, session);
+        if (CylinderSession != session) return;
+        if (CylinderFrameGeneration != frame || [CylinderActiveFolderView isScrolling]) {
+            CylinderScheduleIdleCheck(session);
         } else {
             CylinderFinishActiveFolderScroll();
         }
     });
 }
 
-static void CylinderBeginFolderScroll(SBFolderView *folderView) API_AVAILABLE(ios(11.0));
 static void CylinderBeginFolderScroll(SBFolderView *folderView)
 {
     CylinderFrameGeneration += 1;
@@ -57,27 +55,24 @@ static void CylinderBeginFolderScroll(SBFolderView *folderView)
     CylinderActiveFolderView = folderView;
     CylinderRandomSeed = arc4random();
     CylinderUpdateScreenMetrics();
-    NSUInteger generation = ++CylinderCleanupGeneration;
 
+    NSUInteger session = CylinderSession;
+    // SpringBoard only calls completion blocks for a scroll it knows of, not when something else moves the page.
     if (![folderView isScrolling]) {
-        CylinderScheduleIdleCheck(folderView, generation);
+        CylinderScheduleIdleCheck(session);
         return;
     }
-
-    __weak SBFolderView *weakFolderView = folderView;
-    [folderView performWhenScrollingEndsUsingBlock:^{
-        SBFolderView *strongFolderView = weakFolderView;
-        if (!strongFolderView || CylinderActiveFolderView != strongFolderView) return;
-        if (CylinderCleanupGeneration != generation) return;
-        CylinderFinishActiveFolderScroll();
+    [folderView _addScrollingCompletionBlock:^{
+        if (CylinderSession == session) CylinderFinishActiveFolderScroll();
     }];
 }
 
-BOOL CylinderHandleLegacyFolderScroll(SBFolderView *folderView, SBIconScrollView *scrollView)
+/// Runs the effect on the legacy folder's visible pages for the scroll view's current offset.
+static BOOL CylinderApplyLegacyFrame(UIScrollView *scrollView)
 {
+    CylinderReapplyRequested = NO;
     CGRect visibleRect = scrollView.bounds;
     Class iconListViewClass = objc_getClass("SBIconListView");
-    CylinderBeginFolderScroll(folderView);
 
     for (UIView *subview in scrollView.subviews) {
         if (![subview isMemberOfClass:iconListViewClass]) continue;
@@ -101,15 +96,23 @@ BOOL CylinderHandleLegacyFolderScroll(SBFolderView *folderView, SBIconScrollView
     return YES;
 }
 
-BOOL CylinderHandleModernFolderScroll(SBFolderView *folderView, SBIconScrollView *scrollView)
+/// The pages SpringBoard reports as visible, limited to icon pages. The Today view and App Library are custom
+/// pages whose icon lists SBRootFolderView also returns, and Cylinder never animated them before iOS 14. A range that
+/// only covers a custom page becomes empty, and the frame still restores the icon page that left.
+static void CylinderGetVisiblePageRange(SBFolderView *folderView, NSInteger *leading, NSInteger *trailing) API_AVAILABLE(ios(14.0))
 {
-    NSInteger leading;
-    NSInteger trailing;
-    [folderView getLeadingVisiblePageIndex:&leading trailingVisiblePageIndex:&trailing];
+    [folderView getLeadingVisiblePageIndex:leading trailingVisiblePageIndex:trailing];
+    *leading = MAX(*leading, [folderView firstIconPageIndex]);
+    *trailing = MIN(*trailing, [folderView lastIconPageIndex]);
+}
 
-    if (leading == NSIntegerMax || trailing == NSIntegerMax || leading > trailing || trailing - leading > 16) return YES;
-
-    CylinderBeginFolderScroll(folderView);
+/// Runs the effect on the modern folder's visible pages for the scroll view's current offset.
+static BOOL CylinderApplyModernFrame(SBFolderView *folderView, UIScrollView *scrollView) API_AVAILABLE(ios(14.0))
+{
+    CylinderReapplyRequested = NO;
+    NSInteger leading, trailing;
+    CylinderGetVisiblePageRange(folderView, &leading, &trailing);
+    NSUInteger pass = ++CylinderPassGeneration;
     CGFloat contentOffsetX = scrollView.contentOffset.x;
 
     for (NSInteger pageIndex = leading; pageIndex <= trailing; pageIndex++) {
@@ -117,7 +120,7 @@ BOOL CylinderHandleModernFolderScroll(SBFolderView *folderView, SBIconScrollView
         if (!listView || CGRectGetWidth(listView.bounds) <= 0) continue;
 
         CylinderPageContext *context = [CylinderPageContext contextForPage:listView];
-        context.lastFrame = CylinderFrameGeneration;
+        context.lastFrame = pass;
         [context prepareForFrame];
 
         CGPoint nativePageOffset = [folderView _scrollOffsetForPageAtIndex:pageIndex];
@@ -131,10 +134,53 @@ BOOL CylinderHandleModernFolderScroll(SBFolderView *folderView, SBIconScrollView
         [context finishFrame];
         if (!succeeded) return NO;
 
-        if (transitionTarget) CylinderTransitionFollow(transitionTarget);
+        if (transitionTarget) CylinderTransitionFollow(transitionTarget, [context effectAlphaOfView:transitionTarget]);
     }
-    [CylinderPageContext restoreContextsOutsideFrame:CylinderFrameGeneration];
+    [CylinderPageContext restoreContextsOutsideFrame:pass];
     CylinderTransitionFinishFrame(contentOffsetX, CGRectGetWidth(scrollView.bounds));
 
     return YES;
+}
+
+static BOOL CylinderApplyFrame(SBFolderView *folderView, UIScrollView *scrollView)
+{
+    if (@available(iOS 14, *)) return CylinderApplyModernFrame(folderView, scrollView);
+    return CylinderApplyLegacyFrame(scrollView);
+}
+
+BOOL CylinderHandleFolderScroll(SBFolderView *folderView, SBIconScrollView *scrollView)
+{
+    CylinderBeginFolderScroll(folderView);
+    CylinderActiveScrollView = scrollView;
+    return CylinderApplyFrame(folderView, scrollView);
+}
+
+@interface CATransaction (CylinderPrivate)
++ (void)addCommitHandler:(void (^)(void))handler forPhase:(int)phase;
+@end
+
+/// Runs after the transaction's layout pass and before it reaches the render server.
+static const int CylinderTransactionPhasePreCommit = 1;
+
+void CylinderActiveFolderScrollNeedsReapply(void)
+{
+    if (!CylinderActiveFolderView) return;
+    CylinderReapplyRequested = YES;
+
+    NSUInteger session = CylinderSession;
+    if (CylinderReapplySession == session) return;
+    CylinderReapplySession = session;
+
+    [CATransaction addCommitHandler:^{
+        if (CylinderSession != session) return;
+        CylinderReapplySession = 0;
+        // A scroll frame that ran after the request already put the effect back.
+        SBFolderView *folderView = CylinderActiveFolderView;
+        UIScrollView *scrollView = CylinderActiveScrollView;
+        if (!CylinderReapplyRequested || !folderView || !scrollView) return;
+
+        BOOL succeeded = CylinderApplyFrame(folderView, scrollView);
+        // The next scroll frame fails the same way and turns Cylinder off.
+        if (!succeeded) CylinderFinishActiveFolderScroll();
+    } forPhase:CylinderTransactionPhasePreCommit];
 }

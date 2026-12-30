@@ -5,6 +5,11 @@
 #import <QuartzCore/QuartzCore.h>
 #import <UIKit/UIKit.h>
 
+// A flight only begins in TransitionHooks, which need iOS 14, so nothing here checks for older versions.
+#pragma clang diagnostic ignored "-Wunguarded-availability-new"
+
+API_AVAILABLE(ios(12.0)) @interface CAMatchMoveAnimation : CAAnimation
+@end
 
 typedef struct {
     double m[3][3];
@@ -123,27 +128,30 @@ typedef struct {
     __unsafe_unretained CALayer *layer;
     __unsafe_unretained CALayer *source;
     CGPoint point;
+    /// The axes the match-move moves the layer along. A folder's tracks only x, leaving y to the layer's position.
+    BOOL appliesX;
+    BOOL appliesY;
 } CylinderMatchMove;
 
-static BOOL CylinderFindMatchMove(CALayer *layer, CALayer *icon, CylinderMatchMove *result)
+/// With `icon`, only a match-move that tracks the icon counts: its source lies inside the icon or, when
+/// `sourceMayHoldIcon` is set, is the list the icon sits on, which is how folders track their icon.
+static BOOL CylinderFindMatchMove(CALayer *layer, CALayer *icon, BOOL sourceMayHoldIcon, CylinderMatchMove *result)
 {
-    static Class matchMoveClass;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{ matchMoveClass = NSClassFromString(@"CAMatchMoveAnimation"); });
-    if (!matchMoveClass) return NO;
-
     for (CALayer *candidate = layer; candidate; candidate = candidate.superlayer) {
         for (NSString *key in candidate.animationKeys) {
             CAAnimation *animation = [candidate animationForKey:key];
-            if (![animation isKindOfClass:matchMoveClass]) continue;
+            if (![animation isKindOfClass:CAMatchMoveAnimation.class]) continue;
             if ([[animation valueForKey:@"targetsSuperlayer"] boolValue]) continue;
 
-            id source = [animation valueForKey:@"sourceLayer"];
+            CALayer *source = [animation valueForKey:@"sourceLayer"];
             NSArray<NSValue *> *points = [animation valueForKey:@"sourcePoints"];
-            if (![source isKindOfClass:CALayer.class] || (icon && !CylinderLayerIsInside(source, icon))) continue;
-            if (![points isKindOfClass:NSArray.class] || points.count == 0) continue;
+            if (!source || !points.count) continue;
+            if (icon && !CylinderLayerIsInside(source, icon) && !(sourceMayHoldIcon && CylinderLayerIsInside(icon, source))) continue;
 
-            *result = (CylinderMatchMove){candidate, source, points.firstObject.CGPointValue};
+            NSNumber *appliesX = [animation valueForKey:@"appliesX"];
+            NSNumber *appliesY = [animation valueForKey:@"appliesY"];
+            *result = (CylinderMatchMove){candidate, source, points.firstObject.CGPointValue,
+                                          appliesX ? appliesX.boolValue : YES, appliesY ? appliesY.boolValue : YES};
             return YES;
         }
     }
@@ -220,7 +228,10 @@ static BOOL CylinderLayerIsAnimating(CALayer *layer, int depth)
 
 /// SpringBoard runs one icon zoom at a time, so a single active transition needs no per-animator storage.
 static SBIcon *CylinderTransitionIcon;
-static __weak SBIconView *CylinderFlyingIconView;
+/// The animator-owned view that flies to the icon: an app's icon view, or the folder view of a closing folder.
+static __weak UIView *CylinderFlyingView;
+/// A folder's flight moves only through its match-move, whose source is the list holding the folder icon.
+static BOOL CylinderFlightIsFolder;
 static __weak CALayer *CylinderSteeredLayer;
 static CATransform3D CylinderSavedSublayerTransform;
 static float CylinderSavedOpacity;
@@ -259,24 +270,40 @@ static void CylinderTakeLayer(CALayer *layer)
     CylinderSavedOpacity = layer.opacity;
 }
 
-void CylinderTransitionPrepared(SBIconView *iconView)
+static void CylinderTransitionBegin(SBIcon *icon, UIView *flyingView, BOOL folder)
 {
     CylinderReleaseSteering();
-    CylinderTransitionIcon = iconView.icon;
-    CylinderFlyingIconView = iconView;
+    CylinderTransitionIcon = icon;
+    CylinderFlyingView = flyingView;
+    CylinderFlightIsFolder = folder;
     CylinderBaselineIconView = nil;
     CylinderTargetPageOffsetX = NAN;
 }
 
-void CylinderTransitionWillCleanup(SBIconView *iconView)
+void CylinderTransitionPrepared(SBIconView *iconView)
 {
-    if (CylinderFlyingIconView != iconView) return;
+    CylinderTransitionBegin(iconView.icon, iconView, NO);
+}
+
+void CylinderTransitionFolderPrepared(SBFolderIconZoomAnimator *animator)
+{
+    SBIconView *iconView = animator.targetIconView;
+    UIView *folderView = animator.defaultTargetIconContainerView;
+    if (!iconView.icon || !folderView) return;
+    CylinderTransitionBegin(iconView.icon, folderView, YES);
+}
+
+static void CylinderTransitionFlightWillEnd(UIView *flyingView)
+{
+    if (!flyingView || CylinderFlyingView != flyingView) {
+        return;
+    }
 
     BOOL settledElsewhere = !isnan(CylinderTargetPageOffsetX) &&
         fabs(CylinderContentOffsetX - CylinderTargetPageOffsetX) >= CylinderPageWidth / 2;
     CylinderMatchMove match;
     CALayer *layer = CylinderSteeredLayer;
-    if (!layer && CylinderFindMatchMove(iconView.layer, nil, &match)) layer = match.layer;
+    if (!layer && CylinderFindMatchMove(flyingView.layer, nil, NO, &match)) layer = match.layer;
     if ((CylinderFlightHidden || settledElsewhere) && layer) {
         CylinderTakeLayer(layer);
         CylinderHandBack = [[CylinderPendingHandBack alloc] initWithLayer:layer
@@ -287,13 +314,29 @@ void CylinderTransitionWillCleanup(SBIconView *iconView)
     }
     CylinderReleaseSteering();
     CylinderTransitionIcon = nil;
-    CylinderFlyingIconView = nil;
+    CylinderFlyingView = nil;
     CylinderBaselineIconView = nil;
+}
+
+void CylinderTransitionWillCleanup(SBIconView *iconView)
+{
+    CylinderTransitionFlightWillEnd(iconView);
+}
+
+void CylinderTransitionFolderWillCleanup(SBFolderIconZoomAnimator *animator)
+{
+    // Each zoom cleans up once it finishes, and only the tracked one may end the flight.
+    if (CylinderFlyingView && CylinderFlyingView == animator.defaultTargetIconContainerView) {
+        CylinderTransitionFlightWillEnd(CylinderFlyingView);
+    }
 }
 
 void CylinderTransitionWillBeHiddenBySpringBoard(void)
 {
     [CylinderHandBack leaveOpacity];
+    // The switcher hides its own zoom-down view, which only an app's flight uses; a folder closing on the
+    // same Home press keeps its flight.
+    if (CylinderFlightIsFolder) return;
     CALayer *layer = CylinderSteeredLayer;
     if (layer) {
         [CylinderHandBack finish];
@@ -306,7 +349,7 @@ void CylinderTransitionWillBeHiddenBySpringBoard(void)
     CylinderHasMatchMove = NO;
     CylinderFlightHidden = NO;
     CylinderTransitionIcon = nil;
-    CylinderFlyingIconView = nil;
+    CylinderFlyingView = nil;
     CylinderBaselineIconView = nil;
     CylinderTargetPageOffsetX = NAN;
 }
@@ -315,10 +358,10 @@ SBIconView *CylinderTransitionTargetOnPage(SBIconListView *listView)
 {
     if (!CylinderTransitionIcon) return nil;
 
-    SBIconView *flyingIconView = CylinderFlyingIconView;
+    UIView *flyingView = CylinderFlyingView;
     SBIconView *targetIconView = [listView displayedIconViewForIcon:CylinderTransitionIcon];
     // Some transitions animate the Home Screen icon itself, which already inherits the page transform.
-    if (!flyingIconView || targetIconView == flyingIconView) return nil;
+    if (!flyingView || targetIconView == flyingView) return nil;
     return targetIconView;
 }
 
@@ -327,7 +370,7 @@ void CylinderTransitionCaptureBaseline(SBIconView *iconView, CGFloat pageOffsetX
 {
     CylinderTargetPageOffsetX = pageOffsetX;
     CylinderBaselineToScreen = CylinderLayerToScreen(iconView.layer);
-    CylinderHasMatchMove = CylinderFindMatchMove(CylinderFlyingIconView.layer, iconView.layer, &CylinderActiveMatchMove);
+    CylinderHasMatchMove = CylinderFindMatchMove(CylinderFlyingView.layer, iconView.layer, CylinderFlightIsFolder, &CylinderActiveMatchMove);
     if (CylinderHasMatchMove && CylinderActiveMatchMove.source != iconView.layer) {
         CylinderSourceBaselineToScreen = CylinderLayerToScreen(CylinderActiveMatchMove.source);
     } else {
@@ -336,10 +379,10 @@ void CylinderTransitionCaptureBaseline(SBIconView *iconView, CGFloat pageOffsetX
     CylinderBaselineIconView = iconView;
 }
 
-void CylinderTransitionFollow(SBIconView *iconView)
+void CylinderTransitionFollow(SBIconView *iconView, CGFloat effectAlpha)
 {
-    SBIconView *flyingIconView = CylinderFlyingIconView;
-    if (!flyingIconView || CylinderBaselineIconView != iconView) return;
+    UIView *flyingView = CylinderFlyingView;
+    if (!flyingView || CylinderBaselineIconView != iconView) return;
 
     CylinderHomography iconToScreen = CylinderLayerToScreen(iconView.layer);
     CALayer *layer;
@@ -361,8 +404,12 @@ void CylinderTransitionFollow(SBIconView *iconView)
             return;
         }
         layer = CylinderActiveMatchMove.layer;
+        // Along an axis the match-move leaves alone, the layer stays at its own position wherever the source goes.
+        if (!CylinderActiveMatchMove.appliesX) renderedPosition.x = stockPosition.x = layer.position.x;
+        if (!CylinderActiveMatchMove.appliesY) renderedPosition.y = stockPosition.y = layer.position.y;
     } else {
-        layer = flyingIconView.superview.layer;
+        // Without its match-move a folder has nothing that places it, so it is left alone.
+        layer = CylinderFlightIsFolder ? nil : flyingView.superview.layer;
         if (!layer) return;
         renderedPosition = layer.position;
         stockPosition = layer.position;
@@ -390,9 +437,11 @@ void CylinderTransitionFollow(SBIconView *iconView)
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
     layer.sublayerTransform = CylinderTransformFromHomography(sublayer);
-    layer.opacity = CylinderSavedOpacity * iconView.alpha * iconView.superview.alpha;
+    layer.opacity = CylinderSavedOpacity * effectAlpha;
     [CATransaction commit];
 }
+
+static void CylinderTransitionHideIfTargetIsGone(void);
 
 void CylinderTransitionPagesRestored(void)
 {
@@ -408,15 +457,24 @@ void CylinderTransitionFinishFrame(CGFloat contentOffsetX, CGFloat pageWidth)
     CylinderTransitionHideIfTargetIsGone();
 }
 
-void CylinderTransitionHideIfTargetIsGone(void)
+/// The icon view a match-move tracks. A folder's follows the list its icon is on, or the icon itself in an iPad's floating
+/// Dock; an app's follows the icon.
+static SBIconView *CylinderMatchMoveIconView(CylinderMatchMove match)
 {
-    SBIconView *flyingIconView = CylinderFlyingIconView;
+    id source = match.source.delegate;
+    if ([source respondsToSelector:@selector(icon)]) return ((SBIconView *)source).icon == CylinderTransitionIcon ? source : nil;
+    return CylinderFlightIsFolder ? [(SBIconListView *)source displayedIconViewForIcon:CylinderTransitionIcon] : nil;
+}
+
+static void CylinderTransitionHideIfTargetIsGone(void)
+{
+    UIView *flyingView = CylinderFlyingView;
     CylinderMatchMove match;
-    if (!CylinderTransitionIcon || !flyingIconView || !CylinderFindMatchMove(flyingIconView.layer, nil, &match)) return;
+    if (!CylinderTransitionIcon || !flyingView || !CylinderFindMatchMove(flyingView.layer, nil, NO, &match)) return;
 
     BOOL visible = NO;
-    SBIconView *source = (SBIconView *)match.source.delegate;
-    if ([source isKindOfClass:UIView.class] && [source respondsToSelector:@selector(icon)] && source.icon == CylinderTransitionIcon) {
+    SBIconView *source = CylinderMatchMoveIconView(match);
+    if (source) {
         UIWindow *window = source.window;
         visible = window && CGRectIntersectsRect([source convertRect:source.bounds toView:nil], window.bounds);
     }

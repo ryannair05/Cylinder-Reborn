@@ -10,7 +10,7 @@ return function(page, offset, screen_width, screen_height)
 	if percent>0 then side = 1 end
 	local pathX = width*side
 	local bottom = page.height+7
-	local size = math.sqrt(-fixed+1)
+	local size = math.sqrt(math.max(1-fixed, 0))
 	for i, icon in subviews(page) do
 		local iconX, iconY = icon:center()
 		local absX  = iconX+side*(screen_width-2*iconX)

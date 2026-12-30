@@ -17,18 +17,18 @@ You should have received a copy of the GNU General Public License
 along with Cylinder.  If not, see <http://www.gnu.org/licenses/>.
 */
 
-#import <UIKit/UIKit.h>
-#import "CLAlignedTableViewCell.h"
+#import <Foundation/Foundation.h>
 
+/// An effect script in one of /Library/Cylinder's folders.
 @interface CLEffect : NSObject
 
-@property (nonatomic, assign) CLAlignedTableViewCell *cell;
-@property (nonatomic, copy) NSString *name;
-@property (nonatomic, copy) NSString *path;
-@property (nonatomic, copy) NSString *directory;
+@property (nonatomic, copy, readonly) NSString *name;
+@property (nonatomic, copy, readonly) NSString *directory;
+/// The tweak could not run it.
 @property (nonatomic, assign, getter=isBroken) BOOL broken;
-@property (nonatomic, assign, getter=isSelected) BOOL selected;
 
-- (id)initWithPath:(NSString *)path;
+- (instancetype)initWithName:(NSString *)name directory:(NSString *)directory;
+/// Whether `dictionary`, from the settings or the tweak's error file, names this effect.
+- (BOOL)matchesDictionary:(NSDictionary *)dictionary;
 
 @end

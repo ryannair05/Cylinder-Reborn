@@ -1,135 +1,129 @@
 #import "CylinderSettings.h"
 #import "../Defines.h"
-#import "CLEffect.h"
 
-@interface CylinderSettingsListController()
+static NSString *const EffectSpecifierID = @"effect";
+
+UITableView *CLSettingsTableView(id<UITableViewDataSource, UITableViewDelegate> controller)
 {
-    NSString *_defaultFooterText;
+    UITableViewStyle style = UITableViewStyleGrouped;
+    if (@available(iOS 13, *)) style = UITableViewStyleInsetGrouped;
+    UITableView *tableView = [[UITableView alloc] initWithFrame:CGRectZero style:style];
+    tableView.dataSource = controller;
+    tableView.delegate = controller;
+    return tableView;
 }
-@property (nonatomic, retain, readwrite) NSUserDefaults *settings;
-@end
 
-@implementation CylinderSettingsListController
-@synthesize settings = _settings;
+@implementation CylinderSettingsListController {
+    NSUserDefaults *_settings;
+}
 
-- (instancetype)init { 
-    self = [super init];
-
-    if (self) {
-        self.settings = [[NSUserDefaults alloc] initWithSuiteName:@"com.ryannair05.cylinder"];
-        [self.settings registerDefaults:@{ PrefsEffectKey: DEFAULT_EFFECTS }];
-        NSString *footerPath = [[NSBundle bundleForClass:self.class] pathForResource:@"CylinderSettings" ofType:@"strings" inDirectory:nil forLocalization:@"en"];
-        _defaultFooterText = [[NSDictionary dictionaryWithContentsOfFile:footerPath] objectForKey:@"FOOTER_TEXT"];
+- (instancetype)init
+{
+    if (self = [super init]) {
+        _settings = [[NSUserDefaults alloc] initWithSuiteName:@"com.ryannair05.cylinder"];
+        [_settings registerDefaults:@{PrefsEffectKey: DEFAULT_EFFECTS}];
     }
     return self;
 }
 
-- (NSArray *)specifiers {
-	if (_specifiers == nil) {
-		_specifiers = [self loadSpecifiersFromPlistName:@"CylinderSettings" target:self];
-	}
-	return _specifiers;
-}
-
-- (void)visitWebsite:(id)sender {
-	[[UIApplication sharedApplication] openURL:[NSURL URLWithString:@"http://r333d.com"] options:@{} completionHandler:nil];
-}
-
--(void)visitBarrel:(id)sender
+- (NSArray *)specifiers
 {
-    [[UIApplication sharedApplication] openURL:[NSURL URLWithString:@"cydia://package/com.aaronash.barrel"] options:@{} completionHandler:nil];
+    if (!_specifiers) _specifiers = [self loadSpecifiersFromPlistName:@"CylinderSettings" target:self];
+    return _specifiers;
 }
 
-- (void)visitTwitter:(id)sender {
-    NSString* user = @"rweichler";
-    NSURL* url = [NSURL URLWithString: [@"https://twitter.com/" stringByAppendingString:user]];
-
-    if ([[UIApplication sharedApplication] canOpenURL:[NSURL URLWithString:@"tweetbot://"]]) {
-        url = [NSURL URLWithString: [@"tweetbot:///user_profile/" stringByAppendingString:user]];
-    } else if ([[UIApplication sharedApplication] canOpenURL:[NSURL URLWithString:@"twitterrific://"]]) {
-        url = [NSURL URLWithString: [@"twitterrific:///profile?screen_name=" stringByAppendingString:user]];
-    } else if ([[UIApplication sharedApplication] canOpenURL:[NSURL URLWithString:@"tweetings://"]]) {
-        url = [NSURL URLWithString: [@"tweetings:///user?screen_name=" stringByAppendingString:user]];
-    } else if ([[UIApplication sharedApplication] canOpenURL:[NSURL URLWithString:@"twitter://"]]) {
-        url = [NSURL URLWithString: [@"twitter://user?screen_name=" stringByAppendingString:user]];
-    }
-
-    [[UIApplication sharedApplication] openURL:url options:@{} completionHandler:nil];
-}
-
-- (void)visitGithub:(id)sender {
-	[[UIApplication sharedApplication] openURL:[NSURL URLWithString:@"https://github.com/ryannair05/Cylinder-Reborn"] options:@{} completionHandler:nil];
-}
-
-- (void)visitReddit:(id)sender {
-    if ([[UIApplication sharedApplication] canOpenURL:[NSURL URLWithString:@"apollo://"]]) {
-        [[UIApplication sharedApplication] openURL:[NSURL URLWithString:@"apollo://reddit.com/r/cylinder"] options:@{} completionHandler:nil];
-    }
-    else {
-        [[UIApplication sharedApplication] openURL:[NSURL URLWithString:@"http://reddit.com/r/cylinder"] options:@{} completionHandler:nil];
-    }
-}
-
-- (void)writeSettings {
-
-    CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(), (CFStringRef) kCylinderSettingsChanged, NULL, NULL, YES);
-}
-
--(void)setSelectedEffects:(NSArray *)effects
+- (void)viewWillAppear:(BOOL)animated
 {
-    NSMutableString *text = [NSMutableString string];
-    NSMutableArray *toWrite = [NSMutableArray arrayWithCapacity:effects.count];
-    for(CLEffect *effect in effects)
-    {
-        if(!effect.name || !effect.directory) continue;
-
-        NSDictionary *dict = [NSDictionary dictionaryWithObjectsAndKeys:effect.name, PrefsEffectKey, effect.directory, PrefsEffectDirKey, nil];
-        [toWrite addObject:dict];
-
-        [text appendString:effect.name];
-        if(effect != effects.lastObject)
-        {
-            [text appendString:@", "];
-        }
-    }
-
-    UITableViewCell *cell = [self.table cellForRowAtIndexPath:[NSIndexPath indexPathForRow:1 inSection:0]];
-    cell.detailTextLabel.text = text;
-
-    [_settings setObject:toWrite forKey:PrefsEffectKey];
-    self.selectedFormula = nil;
-    [self writeSettings];
+    [super viewWillAppear:animated];
+    [self reloadSpecifierID:EffectSpecifierID];
 }
 
--(void)setFormulas:(NSDictionary *)formulas
+/// The effects in use, which the page shows next to "Effects".
+- (NSString *)effectNames:(PSSpecifier *)specifier
+{
+    return [[self.effects valueForKey:PrefsEffectKey] componentsJoinedByString:@", "];
+}
+
+/// Not every translation has the footer, so it falls back to the English one.
+- (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section
+{
+    if (section != 1) return [super tableView:tableView titleForFooterInSection:section];
+    NSBundle *bundle = [NSBundle bundleForClass:self.class];
+    NSString *english = [bundle pathForResource:@"CylinderSettings" ofType:@"strings" inDirectory:nil forLocalization:@"en"];
+    return LOCALIZE(@"FOOTER_TEXT", [NSDictionary dictionaryWithContentsOfFile:english][@"FOOTER_TEXT"]);
+}
+
+#pragma mark - Settings
+
+- (NSArray<NSDictionary *> *)effects
+{
+    return [_settings arrayForKey:PrefsEffectKey];
+}
+
+- (void)setEffects:(NSArray<NSDictionary *> *)effects
+{
+    [_settings setObject:effects forKey:PrefsEffectKey];
+    [_settings removeObjectForKey:PrefsSelectedFormulaKey];
+    CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(), (CFStringRef)kCylinderSettingsChanged, NULL, NULL, YES);
+}
+
+- (NSDictionary *)formulas
+{
+    return [_settings dictionaryForKey:PrefsFormulaKey] ?: @{};
+}
+
+- (void)setFormulas:(NSDictionary *)formulas
 {
     [_settings setObject:formulas forKey:PrefsFormulaKey];
 }
 
--(void)setSelectedFormula:(NSString *)formula
+- (NSString *)selectedFormula
 {
-    if(!formula)
-    {
+    return [_settings stringForKey:PrefsSelectedFormulaKey];
+}
+
+- (void)setSelectedFormula:(NSString *)formula
+{
+    if (!formula) {
+        // The effects in use stay as they are; they just no longer belong to a saved formula.
         [_settings removeObjectForKey:PrefsSelectedFormulaKey];
         return;
     }
-
+    self.effects = self.formulas[formula];
     [_settings setObject:formula forKey:PrefsSelectedFormulaKey];
-
-    NSDictionary *formulas = [_settings objectForKey:PrefsFormulaKey];
-    NSArray *effects = [formulas objectForKey:formula];
-
-    if(effects)
-        [_settings setObject:effects forKey:PrefsEffectKey];
-
 }
 
--(NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section
+#pragma mark - Links
+
+static void CLOpenURL(NSString *url)
 {
-    if(section == 1)
-        return LOCALIZE(@"FOOTER_TEXT", _defaultFooterText);
-    else
-        return [super tableView:tableView titleForFooterInSection:section];
+    [UIApplication.sharedApplication openURL:[NSURL URLWithString:url] options:@{} completionHandler:nil];
+}
+
+- (void)visitBarrel:(id)sender
+{
+    CLOpenURL(@"cydia://package/com.aaronash.barrel");
+}
+
+- (void)visitRyan:(id)sender
+{
+    CLOpenURL(@"https://twitter.com/ryannair05");
+}
+
+- (void)visitTwitter:(id)sender
+{
+    CLOpenURL(@"https://twitter.com/rweichler");
+}
+
+- (void)visitGithub:(id)sender
+{
+    CLOpenURL(@"https://github.com/ryannair05/Cylinder-Reborn");
+}
+
+- (void)visitReddit:(id)sender
+{
+    BOOL apollo = [UIApplication.sharedApplication canOpenURL:[NSURL URLWithString:@"apollo://"]];
+    CLOpenURL(apollo ? @"apollo://reddit.com/r/cylinder" : @"https://reddit.com/r/cylinder");
 }
 
 @end

@@ -23,6 +23,7 @@ endif
 
 export ADDITIONAL_CFLAGS = -DTHEOS_LEAN_AND_MEAN -fobjc-arc -DLUA_USE_IOS
 
+# Current Xcodes sign arm64e class data in a way that iOS 15 cannot load. Xcode 11 does not know the flag.
 ifneq ($(ROOTFUL),1)
 export ADDITIONAL_CFLAGS += -fno-ptrauth-objc-class-ro
 endif
@@ -44,4 +45,3 @@ include $(THEOS_MAKE_PATH)/aggregate.mk
 internal-stage::
 	$(ECHO_NOTHING)mkdir -p $(THEOS_STAGING_DIR)/Library/Cylinder/$(ECHO_END)
 	$(ECHO_NOTHING)rsync -a --exclude .DS_Store scripts/ $(THEOS_STAGING_DIR)/Library/Cylinder/$(ECHO_END)
-

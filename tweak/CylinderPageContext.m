@@ -2,31 +2,103 @@
 
 #import "tweak.h"
 
-
-
 CGSize CylinderScreenSize;
-CGFloat CylinderPerspectiveDistance = 1;
+CGFloat CylinderPerspectiveDistance;
 
 void CylinderUpdateScreenMetrics(void)
 {
     CylinderScreenSize = UIScreen.mainScreen.bounds.size;
-    CGFloat distance = (CylinderScreenSize.width + CylinderScreenSize.height) / 2;
-    CylinderPerspectiveDistance = distance > 0 ? distance : 1;
+    CylinderPerspectiveDistance = (CylinderScreenSize.width + CylinderScreenSize.height) / 2;
+}
+
+/// Core Animation asks a view for an action each time one of its layer's properties changes. Outside a UIView
+/// animation block the answer is always "none", yet looking it up took longer than the change itself. Cylinder
+/// writes dozens of properties per frame, so it turns the question off while it writes. Inside an animation block
+/// the writes still animate as SpringBoard intends. Returns whether it turned the lookup off.
+///
+/// The lookup is also how views with private companion layers, such as materials, copy a change onto them, but
+/// UIKit only copies corner and masking properties, which Cylinder never writes.
+///
+/// The flag is set on the current transaction rather than in a nested one, because effects also run from a commit
+/// handler, where closing a nested transaction could start another commit.
+static BOOL CylinderSuspendActions(void)
+{
+    if ([UIView _isInAnimationBlock] || CATransaction.disableActions) return NO;
+    CATransaction.disableActions = YES;
+    return YES;
+}
+
+static void CylinderResumeActions(BOOL suspended)
+{
+    if (suspended) CATransaction.disableActions = NO;
 }
 
 /// Entry storage is never freed: Lua handles point into it, and a context only ever grows.
 static const NSUInteger CylinderInitialEntryCapacity = 48;
-
 
 /// Effects write staged values, and the frame commits each property once, only when it differs from
 /// what the layer shows. A property is dirty while its layer shows a Cylinder value and touched once
 /// the current frame staged it. Dirty properties the frame leaves alone return to their saved values.
 static const CylinderDirtyFlags CylinderDirtyGeometry = CylinderDirtyTransform | CylinderDirtyPosition;
 
+/// Core Animation stores opacity as a float, so a value read back can differ slightly from the one written.
+static inline BOOL CylinderNearlyEqual(CGFloat a, CGFloat b)
+{
+    return fabs(a - b) <= 1e-4 * MAX(1.0, MAX(fabs(a), fabs(b)));
+}
+
+/// CATransform3DEqualToTransform without the calls, since every icon needs it several times per frame.
+static inline BOOL CylinderTransformsEqual(const CATransform3D *a, const CATransform3D *b)
+{
+    const CGFloat *x = &a->m11, *y = &b->m11;
+    BOOL equal = YES;
+    for (int i = 0; i < 16; i++) equal &= x[i] == y[i];
+    return equal;
+}
+
+static BOOL CylinderTransformsNearlyEqual(CATransform3D a, CATransform3D b)
+{
+    // Core Animation keeps transforms at full precision, so a value nobody changed reads back as it was written.
+    if (CylinderTransformsEqual(&a, &b)) return YES;
+    const CGFloat *x = &a.m11, *y = &b.m11;
+    for (int i = 0; i < 16; i++) {
+        if (!CylinderNearlyEqual(x[i], y[i])) return NO;
+    }
+    return YES;
+}
+
+/// SpringBoard can change a property after Cylinder wrote it, as it does when it resets an icon view it
+/// recycles onto another page. Its value then wins: restoring the saved original over it would leave the
+/// icon shrunk or faded wherever SpringBoard puts it next, and the next frame that stages the property
+/// saves SpringBoard's value as the new original.
+static void CylinderEntryReleaseChangedProperties(CylinderEntry *entry)
+{
+    CylinderDirtyFlags changed = 0;
+    if ((entry->dirty & CylinderDirtyTransform) && !CylinderTransformsNearlyEqual(entry->layer.transform, entry->writtenTransform)) {
+        changed |= CylinderDirtyTransform;
+    }
+    if (entry->dirty & CylinderDirtyPosition) {
+        CGPoint position = entry->layer.position;
+        if (!CylinderNearlyEqual(position.x, entry->writtenPosition.x) || !CylinderNearlyEqual(position.y, entry->writtenPosition.y)) {
+            changed |= CylinderDirtyPosition;
+        }
+    }
+    if ((entry->dirty & CylinderDirtyAlpha) && !CylinderNearlyEqual(entry->view.alpha, entry->writtenAlpha)) {
+        changed |= CylinderDirtyAlpha;
+    }
+    if (!changed) return;
+    entry->dirty &= ~changed;
+    entry->hasCachedFrame = NO;
+}
+
 static void CylinderEntryRestore(CylinderEntry *entry, CylinderDirtyFlags flags)
 {
     flags &= entry->dirty;
     entry->touched &= ~flags;
+    if (!flags) return;
+
+    CylinderEntryReleaseChangedProperties(entry);
+    flags &= entry->dirty;
     if (!flags) return;
 
     if (flags & CylinderDirtyTransform) entry->layer.transform = entry->savedTransform;
@@ -36,16 +108,36 @@ static void CylinderEntryRestore(CylinderEntry *entry, CylinderDirtyFlags flags)
     entry->hasCachedFrame = NO;
 }
 
+/// A transform that only scales and translates in the plane, which leaves the layer's edges straight.
+static inline BOOL CylinderTransformIsPlanarScale(CATransform3D t)
+{
+    return t.m12 == 0 && t.m13 == 0 && t.m14 == 0 && t.m21 == 0 && t.m23 == 0 && t.m24 == 0 &&
+           t.m31 == 0 && t.m32 == 0 && t.m34 == 0 && t.m44 == 1;
+}
+
+@interface CylinderPageContext ()
+- (void)antialiasEntry:(CylinderEntry *)entry;
+- (void)keepStackingOfIconContainers;
+@end
+
+@interface CALayer (CylinderPrivate)
+/// Private, YES by default: sublayers draw in zPosition order rather than in the order of `sublayers`.
+@property (nonatomic) BOOL sortsSublayers;
+@end
+
 /// Writes the staged values of `flags` that differ from what the layer shows.
 static void CylinderEntryCommit(CylinderEntry *entry, CylinderDirtyFlags flags)
 {
     flags &= entry->touched;
 
     if (flags & CylinderDirtyTransform) {
-        CATransform3D current = (entry->dirty & CylinderDirtyTransform) ? entry->writtenTransform : entry->savedTransform;
-        if (!CATransform3DEqualToTransform(entry->transform, current)) entry->layer.transform = entry->transform;
+        const CATransform3D *current = (entry->dirty & CylinderDirtyTransform) ? &entry->writtenTransform : &entry->savedTransform;
+        if (!CylinderTransformsEqual(&entry->transform, current)) {
+            entry->layer.transform = entry->transform;
+            if (!entry->antialiased && !CylinderTransformIsPlanarScale(entry->transform)) [entry->context antialiasEntry:entry];
+        }
         entry->writtenTransform = entry->transform;
-        if (CATransform3DEqualToTransform(entry->transform, entry->savedTransform)) entry->dirty &= ~CylinderDirtyTransform;
+        if (CylinderTransformsEqual(&entry->transform, &entry->savedTransform)) entry->dirty &= ~CylinderDirtyTransform;
         else entry->dirty |= CylinderDirtyTransform;
     }
     if (flags & CylinderDirtyPosition) {
@@ -74,7 +166,9 @@ CATransform3D CylinderEntryTransform(CylinderEntry *entry)
 void CylinderEntrySetTransform(CylinderEntry *entry, CATransform3D transform)
 {
     if (!(entry->touched & CylinderDirtyTransform)) {
-        if (!(entry->dirty & CylinderDirtyTransform)) entry->savedTransform = entry->layer.transform;
+        if (!(entry->dirty & CylinderDirtyTransform)) {
+            entry->savedTransform = entry->layer.transform;
+        }
         entry->touched |= CylinderDirtyTransform;
     }
     entry->transform = transform;
@@ -91,7 +185,9 @@ CGPoint CylinderEntryPosition(CylinderEntry *entry)
 void CylinderEntrySetPosition(CylinderEntry *entry, CGPoint position)
 {
     if (!(entry->touched & CylinderDirtyPosition)) {
-        if (!(entry->dirty & CylinderDirtyPosition)) entry->savedPosition = entry->layer.position;
+        if (!(entry->dirty & CylinderDirtyPosition)) {
+            entry->savedPosition = entry->layer.position;
+        }
         entry->touched |= CylinderDirtyPosition;
     }
     entry->position = position;
@@ -108,7 +204,9 @@ CGFloat CylinderEntryAlpha(CylinderEntry *entry)
 void CylinderEntrySetAlpha(CylinderEntry *entry, CGFloat alpha)
 {
     if (!(entry->touched & CylinderDirtyAlpha)) {
-        if (!(entry->dirty & CylinderDirtyAlpha)) entry->savedAlpha = entry->view.alpha;
+        if (!(entry->dirty & CylinderDirtyAlpha)) {
+            entry->savedAlpha = entry->view.alpha;
+        }
         entry->touched |= CylinderDirtyAlpha;
     }
     entry->alpha = alpha;
@@ -127,42 +225,15 @@ CGRect CylinderEntryFrame(CylinderEntry *entry)
             entry->cachedFrame = entry->view.frame;
         }
         entry->hasCachedFrame = YES;
-        entry->hasCachedSize = NO;
     }
     return entry->cachedFrame;
-}
-
-/// A transform that only scales and translates in the plane, whose frame is its bounds scaled by m11 and m22.
-static inline BOOL CylinderTransformIsPlanarScale(CATransform3D t)
-{
-    return t.m12 == 0 && t.m13 == 0 && t.m14 == 0 && t.m21 == 0 && t.m23 == 0 && t.m24 == 0 &&
-           t.m31 == 0 && t.m32 == 0 && t.m34 == 0 && t.m44 == 1;
-}
-
-/// Every write that changes the transform also drops the cached frame, so the size is cached with it.
-CGSize CylinderEntrySize(CylinderEntry *entry)
-{
-    CGRect frame = CylinderEntryFrame(entry);
-    if (!entry->hasCachedSize) {
-        CATransform3D transform = CylinderEntryTransform(entry);
-        if (CylinderTransformIsPlanarScale(transform)) {
-            // Core Animation measures a translated frame as the difference of its translated edges, which
-            // rounds away from the bounds. A page translated by the scroll offset would then report a width
-            // a hair off its real one each frame, and scripts that compare against its middle would flicker.
-            CGSize bounds = entry->layer.bounds.size;
-            entry->cachedSize = CGSizeMake(copysign(bounds.width, transform.m11), copysign(bounds.height, transform.m22));
-        } else {
-            entry->cachedSize = CGSizeMake(CGRectGetWidth(frame) / transform.m11, CGRectGetHeight(frame) / transform.m22);
-        }
-        entry->hasCachedSize = YES;
-    }
-    return entry->cachedSize;
 }
 
 static inline void CylinderEntryBeginFrame(CylinderEntry *entry)
 {
     entry->touched = 0;
     entry->hasCachedFrame = NO;
+    if (entry->dirty) CylinderEntryReleaseChangedProperties(entry);
 }
 
 static inline void CylinderEntryFinishFrame(CylinderEntry *entry)
@@ -182,8 +253,28 @@ static void CylinderEntryAttach(CylinderEntry *entry, UIView *view, CylinderPage
     entry->hasCachedFrame = NO;
     entry->hasGridCoordinate = NO;
     entry->baseFrame = view.frame;
+    entry->size = view.bounds.size;
     entry->viewHandle = (CylinderHandle){CylinderHandleKindView, entry};
     entry->layerHandle = (CylinderHandle){CylinderHandleKindLayer, entry};
+    entry->antialiased = NO;
+}
+
+/// Core Animation draws a tilted or rotated layer's edges aliased unless the layer allows antialiasing, and
+/// SpringBoard leaves that off. An icon's artwork lives in its sublayers, so the whole tree needs it.
+static void CylinderAntialiasLayerTree(CALayer *layer, NSMutableArray<CALayer *> *changed)
+{
+    if (!layer.allowsEdgeAntialiasing) {
+        layer.allowsEdgeAntialiasing = YES;
+        [changed addObject:layer];
+    }
+    for (CALayer *sublayer in layer.sublayers) CylinderAntialiasLayerTree(sublayer, changed);
+}
+
+/// The share of the view's opacity the effect is responsible for.
+static CGFloat CylinderEntryEffectAlpha(CylinderEntry *entry)
+{
+    if (!(entry->dirty & CylinderDirtyAlpha) || entry->savedAlpha <= 0) return 1;
+    return MIN(MAX(entry->writtenAlpha / entry->savedAlpha, 0), 1);
 }
 
 static NSMutableArray<CylinderPageContext *> *CylinderIdleContexts;
@@ -204,13 +295,18 @@ void CylinderEntryLoadGridCoordinate(CylinderEntry *entry)
     /// SpringBoard added or removed one of the page's views since the entries were attached.
     BOOL _subviewsChanged;
     NSUInteger _capacity;
-    CylinderEntry **_iconOrder;
+    /// The frame being staged turned action lookups off.
+    BOOL _suspendedActions;
     BOOL _hasMetrics;
     NSUInteger _maximumIconCount;
     NSUInteger _maximumColumnCount;
     NSUInteger _maximumRowCount;
     /// -1 until resolved; 1 when SBIconCoordinate stores the row first.
     NSInteger _firstCoordinateFieldIsRow;
+    /// Layers whose edge antialiasing Cylinder turned on, turned off again when the page is released.
+    NSMutableArray<CALayer *> *_antialiasedLayers;
+    /// Icon containers on the page whose depth sorting Cylinder turned off, turned on again when the page is released.
+    NSMutableArray<CALayer *> *_unsortedContainers;
 }
 
 + (void)initialize
@@ -253,13 +349,14 @@ void CylinderEntryLoadGridCoordinate(CylinderEntry *entry)
     }
 }
 
-+ (void)pageWillLayOutIcons:(SBIconListView *)page
++ (BOOL)pageWillLayOutIcons:(SBIconListView *)page
 {
     CylinderPageContext *context = [self existingContextForPage:page];
-    if (!context) return;
+    if (!context) return NO;
     [context restore];
     [CylinderActiveContexts removeObjectIdenticalTo:context];
     [CylinderIdleContexts addObject:context];
+    return YES;
 }
 
 + (void)restoreAllContexts:(NSMutableArray<SBIconListView *> *)pages
@@ -304,6 +401,7 @@ void CylinderEntryLoadGridCoordinate(CylinderEntry *entry)
 
 - (void)prepareForFrame
 {
+    _suspendedActions = CylinderSuspendActions();
     if (!_iconViews || _subviewsChanged) {
         // Undo the old layout's changes while its views are still retained, then adopt the new one.
         for (NSUInteger index = 0; index < _count; index++) CylinderEntryRestore(&_entries[index], CylinderDirtyAll);
@@ -324,6 +422,10 @@ void CylinderEntryLoadGridCoordinate(CylinderEntry *entry)
         _iconViews = iconViews;
         _subviewsChanged = NO;
         _count = count;
+        // A tilted page tilts the icons that joined it too.
+        if (_page.antialiased) [self antialiasEntry:&_page];
+        [self keepStackingOfIconContainers];
+
     }
 
     for (NSUInteger index = 0; index < _count; index++) CylinderEntryBeginFrame(&_entries[index]);
@@ -334,12 +436,16 @@ void CylinderEntryLoadGridCoordinate(CylinderEntry *entry)
 {
     for (NSUInteger index = 0; index < _count; index++) CylinderEntryFinishFrame(&_entries[index]);
     CylinderEntryFinishFrame(&_page);
+    CylinderResumeActions(_suspendedActions);
+    _suspendedActions = NO;
 }
 
 - (void)restoreLayout
 {
+    BOOL suspended = CylinderSuspendActions();
     for (NSUInteger index = 0; index < _count; index++) CylinderEntryRestore(&_entries[index], CylinderDirtyAll);
     CylinderEntryRestore(&_page, CylinderDirtyAll);
+    CylinderResumeActions(suspended);
 }
 
 - (void)subviewWillLeave:(UIView *)subview
@@ -357,20 +463,74 @@ void CylinderEntryLoadGridCoordinate(CylinderEntry *entry)
     _subviewsChanged = YES;
 }
 
++ (void)iconViewWillMove:(UIView *)iconView
+{
+    for (CylinderPageContext *context in CylinderActiveContexts) {
+        for (NSUInteger index = 0; index < context->_count; index++) {
+            if (context->_entries[index].view != iconView) continue;
+            // Undo the effect while the view is still where it was applied. Otherwise it carries the effect's
+            // values to its next page, which saves them as that icon's originals.
+            CylinderEntryRestore(&context->_entries[index], CylinderDirtyAll);
+            context->_subviewsChanged = YES;
+            break;
+        }
+    }
+}
+
+- (void)antialiasEntry:(CylinderEntry *)entry
+{
+    if (!_antialiasedLayers) _antialiasedLayers = [NSMutableArray array];
+    entry->antialiased = YES;
+    if (entry != &_page) {
+        CylinderAntialiasLayerTree(entry->layer, _antialiasedLayers);
+        return;
+    }
+    // The page draws nothing itself, but its transform tilts every icon on it.
+    for (NSUInteger index = 0; index < _count; index++) {
+        if (!_entries[index].antialiased) [self antialiasEntry:&_entries[index]];
+    }
+}
+
+/// After an unlock SpringBoard flies the icons in from a container on the page that sorts them by a zPosition it
+/// springs with staggered timing. Effects that overlap icons would swap their stacking many times during the
+/// fly-in, so while the page is in a session the container keeps the order the page itself draws them in.
+- (void)keepStackingOfIconContainers
+{
+    for (UIView *iconView in _iconViews) {
+        UIView *container = iconView.superview;
+        if (!container || container == _retainedPage || ![container isDescendantOfView:_retainedPage]) continue;
+        CALayer *layer = container.layer;
+        if (!layer.sortsSublayers) continue;
+        layer.sortsSublayers = NO;
+        if (!_unsortedContainers) _unsortedContainers = [NSMutableArray array];
+        [_unsortedContainers addObject:layer];
+    }
+}
+
+- (CGFloat)effectAlphaOfView:(UIView *)view
+{
+    CGFloat alpha = CylinderEntryEffectAlpha(&_page);
+    for (NSUInteger index = 0; index < _count; index++) {
+        if (_entries[index].view == view) return alpha * CylinderEntryEffectAlpha(&_entries[index]);
+    }
+    return alpha;
+}
+
 - (void)restore
 {
+    BOOL suspended = CylinderSuspendActions();
     [self restoreLayout];
+    for (CALayer *layer in _antialiasedLayers) layer.allowsEdgeAntialiasing = NO;
+    [_antialiasedLayers removeAllObjects];
+    for (CALayer *layer in _unsortedContainers) layer.sortsSublayers = YES;
+    [_unsortedContainers removeAllObjects];
+    CylinderResumeActions(suspended);
     _iconViews = nil;
     _retainedPage = nil;
     _page.view = nil;
     _page.layer = nil;
     _count = 0;
     _hasMetrics = NO;
-}
-
-static NSUInteger CylinderGridCount(NSUInteger count)
-{
-    return count <= 1024 ? count : 0;
 }
 
 - (void)loadMetrics
@@ -381,13 +541,13 @@ static NSUInteger CylinderGridCount(NSUInteger count)
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
     if (@available(iOS 13, *)) {
-        _maximumIconCount = CylinderGridCount(page.maximumIconCount);
+        _maximumIconCount = page.maximumIconCount;
     } else {
-        _maximumIconCount = CylinderGridCount(page.maxIcons);
+        _maximumIconCount = page.maxIcons;
     }
 #pragma clang diagnostic pop
-    _maximumColumnCount = CylinderGridCount(page.iconColumnsForCurrentOrientation);
-    _maximumRowCount = CylinderGridCount(page.iconRowsForCurrentOrientation);
+    _maximumColumnCount = page.iconColumnsForCurrentOrientation;
+    _maximumRowCount = page.iconRowsForCurrentOrientation;
     _hasMetrics = YES;
 }
 
@@ -421,7 +581,7 @@ static NSUInteger CylinderGridCount(NSUInteger count)
     if (_firstCoordinateFieldIsRow < 0) {
         SBIconListView *page = _retainedPage;
         NSUInteger count;
-        CylinderEntry **icons = [self iconEntriesWithCount:&count];
+        CylinderEntry **icons = CylinderContextIconEntries(self, &count);
         SBIconCoordinate coordinates[MAX(count, 1)];
         CGPoint centers[MAX(count, 1)];
         for (NSUInteger i = 0; i < count; i++) {
@@ -473,7 +633,7 @@ static NSUInteger CylinderGridCount(NSUInteger count)
     NSInteger rows = MAX((NSInteger)self.maximumRowCount, 1);
 
     NSUInteger count;
-    CylinderEntry **icons = [self iconEntriesWithCount:&count];
+    CylinderEntry **icons = CylinderContextIconEntries(self, &count);
     NSInteger iconIndex = 0;
     while ((NSUInteger)iconIndex < count && icons[iconIndex] != entry) iconIndex++;
     entry->row = iconIndex / columns;
@@ -492,12 +652,6 @@ static NSUInteger CylinderGridCount(NSUInteger count)
             entry->column = column;
         }
     }
-}
-
-- (CylinderEntry **)iconEntriesWithCount:(NSUInteger *)count
-{
-    *count = _count;
-    return _iconOrder;
 }
 
 @end

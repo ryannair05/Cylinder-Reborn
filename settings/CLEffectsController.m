@@ -1,261 +1,161 @@
-#import "../Defines.h"
 #import "CLEffectsController.h"
+#import "../Defines.h"
 #import "CylinderSettings.h"
-
-#import "CLAlignedTableViewCell.h"
 #import <libroot.h>
 
-static CLEffectsController *sharedController = nil;
-
-@interface PSViewController(Private)
--(void)viewWillAppear:(BOOL)animated;
-@end
-
-@implementation CLEffectsController
-@synthesize effects = _effects, selectedEffects=_selectedEffects;
-
-- (instancetype)init
-{
-	if (self = [super init])
-    {
-        _tableView = [[UITableView alloc] initWithFrame:CGRectMake(0, 0, self.view.frame.size.width, self.view.frame.size.height) style:UITableViewStyleGrouped];
-        _tableView.dataSource = self;
-        _tableView.delegate = self;
-        // _tableView.editing = false;
-        // _tableView.allowsSelection = true;
-
-        // _tableView.allowsMultipleSelection = false;
-        // _tableView.allowsSelectionDuringEditing = true;
-        // _tableView.allowsMultipleSelectionDuringEditing = true;
-    
-		if ([self respondsToSelector:@selector(setView:)])
-			[self performSelectorOnMainThread:@selector(setView:) withObject:_tableView waitUntilDone:YES];
-
-        self.titleLabel = [[UILabel alloc] initWithFrame:CGRectMake(0,0,10,10)];
-        self.titleLabel.font = [UIFont boldSystemFontOfSize:17];
-        self.titleLabel.text = @"Effects";
-        self.titleLabel.translatesAutoresizingMaskIntoConstraints = NO;
-        self.navigationItem.titleView = [UIView new];
-        [self.navigationItem.titleView addSubview:self.titleLabel];
-
-        [NSLayoutConstraint activateConstraints:@[
-            [self.titleLabel.topAnchor constraintEqualToAnchor:self.navigationItem.titleView.topAnchor],
-            [self.titleLabel.leadingAnchor constraintEqualToAnchor:self.navigationItem.titleView.leadingAnchor],
-            [self.titleLabel.trailingAnchor constraintEqualToAnchor:self.navigationItem.titleView.trailingAnchor],
-            [self.titleLabel.bottomAnchor constraintEqualToAnchor:self.navigationItem.titleView.bottomAnchor],
-        ]];
-
-        self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithTitle:LOCALIZE(@"RESET_EFFECTS", @"Clear") style:UIBarButtonItemStylePlain target:self action:@selector(clear:)];
-
-	}
-    sharedController = self;
-	return self;
+@implementation CLEffectsController {
+    UITableView *_tableView;
+    NSArray<CLEffect *> *_effects;
+    NSMutableArray<CLEffect *> *_selectedEffects;
 }
 
-- (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
-    if (section == 0) {
-        return @"WARNING: combining certain 3D effects may cause lag";
-    }
-    return nil;
+static void CLScriptErrorsChanged(__unused CFNotificationCenterRef center, void *observer, __unused CFStringRef name,
+                                  __unused const void *object, __unused CFDictionaryRef userInfo)
+{
+    [(__bridge CLEffectsController *)observer loadErrors];
 }
 
-- (void)addEffectsFromDirectory:(NSString *)directory
+- (void)loadView
 {
-    NSFileManager *manager = [NSFileManager defaultManager];
-    NSArray *directoryContents = [manager contentsOfDirectoryAtPath:directory error:nil];
-
-    for (NSString *dirName in directoryContents)
-    {
-        NSString *path = [directory stringByAppendingPathComponent:dirName];
-
-        BOOL isDir;
-        if(![manager fileExistsAtPath:path isDirectory:&isDir] || !isDir) continue;
-
-        NSArray *scripts = [manager contentsOfDirectoryAtPath:path error:nil];
-        if(scripts.count == 0) continue;
-
-        for(NSString *script in scripts)
-        {
-            CLEffect *effect = [[CLEffect alloc] initWithPath:[path stringByAppendingPathComponent:script]];
-            if(effect)
-                [self.effects addObject:effect];
-        }
-    }
-    [self.effects sortUsingComparator:^NSComparisonResult(CLEffect *effect1, CLEffect *effect2)
-    {
-        return [effect1.name compare:effect2.name];
-    }];
+    self.view = _tableView = CLSettingsTableView(self);
 }
 
--(CLEffect *)effectWithName:(NSString *)name inDirectory:(NSString *)directory
+- (void)viewDidLoad
 {
-    if(!name || !directory) return nil;
-
-    for(CLEffect *effect in self.effects)
-    {
-        if([effect.name isEqualToString:name] && [effect.directory isEqualToString:directory])
-        {
-            return effect;
-        }
-    }
-    return nil;
-}
-
-- (void)refreshList
-{
-    self.effects = [NSMutableArray array];
-    CylinderSettingsListController *ctrl = (CylinderSettingsListController*)self.parentController;
-    // Matches scripts_directory() in the tweak: libroot resolves the jailbreak root on rootful, rootless and roothide.
-    [self addEffectsFromDirectory:JBROOT_PATH_NSSTRING(@"/Library/Cylinder")];
-   
-    NSArray *effects = [ctrl.settings objectForKey:PrefsEffectKey];
-    self.selectedEffects = [NSMutableArray array];
-
-    for(NSDictionary *dict in effects)
-    {
-        NSString *name = [dict objectForKey:PrefsEffectKey];
-        NSString *dir = [dict objectForKey:PrefsEffectDirKey];
-        CLEffect *effect = [self effectWithName:name inDirectory:dir];
-        effect.selected = true;
-        if(effect)
-            [self.selectedEffects addObject:effect];
-    }
-}
-
-- (void)clear:(id)sender
-{
-    for(CLEffect *effect in self.selectedEffects)
-    {
-        effect.selected = false;
-        [self setCellIcon:effect.cell effect:effect];
-    }
-
-    self.selectedEffects = [NSMutableArray array];
-    [_tableView reloadData];
-
-    [self updateSettings];
-}
-
-- (void)viewWillAppear:(BOOL)animated
-{
-    if(!_initialized)
-    {
-        [self refreshList];
-        _initialized = true;
-    }
-    [super viewWillAppear:animated];
-
+    [super viewDidLoad];
+    self.navigationItem.title = LOCALIZE(@"EFFECTS", @"Effects");
+    self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithTitle:LOCALIZE(@"RESET_EFFECTS", @"Clear")
+                                                                              style:UIBarButtonItemStylePlain target:self action:@selector(clear:)];
+    [self loadEffects];
+    [self loadErrors];
+    CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(), (__bridge const void *)self, CLScriptErrorsChanged,
+                                    (CFStringRef)kCylinderScriptErrors, NULL, CFNotificationSuspensionBehaviorCoalesce);
 }
 
 - (void)dealloc
 {
-    sharedController = nil;
+    CFNotificationCenterRemoveEveryObserver(CFNotificationCenterGetDarwinNotifyCenter(), (__bridge const void *)self);
 }
 
-- (id)view
+- (CylinderSettingsListController *)settingsController
 {
-    return _tableView;
+    return (CylinderSettingsListController *)self.parentController;
 }
 
-- (NSInteger) tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section
+/// The tweak reads the scripts from the same place: script_path() in luastuff.m.
+static NSString *CLScriptsDirectory(void)
 {
-    return self.effects.count;
-
+    return JBROOT_PATH_NSSTRING(@"/Library/Cylinder");
 }
 
--(void)setCellIcon:(UITableViewCell *)cell effect:(CLEffect *)effect
+- (void)loadEffects
 {
-    if(effect.broken)
-        cell.imageView.image = [UIImage imageNamed:@"error" inBundle:[NSBundle bundleForClass:self.class] compatibleWithTraitCollection:nil];
-}
-
--(id)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath
-{
-    CLAlignedTableViewCell *cell = (CLAlignedTableViewCell*)[tableView dequeueReusableCellWithIdentifier:@"EffectCell"];
-    if (!cell)
-    {
-        cell = [CLAlignedTableViewCell.alloc initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"EffectCell"];
-        cell.textLabel.adjustsFontSizeToFitWidth = true;
-        cell.accessoryType = UITableViewCellAccessoryNone;
+    NSString *root = CLScriptsDirectory();
+    NSFileManager *manager = NSFileManager.defaultManager;
+    NSMutableArray<CLEffect *> *effects = [NSMutableArray array];
+    for (NSString *directory in [manager contentsOfDirectoryAtPath:root error:nil]) {
+        for (NSString *file in [manager contentsOfDirectoryAtPath:[root stringByAppendingPathComponent:directory] error:nil]) {
+            if (![file.pathExtension isEqualToString:@"lua"]) continue;
+            [effects addObject:[[CLEffect alloc] initWithName:file.stringByDeletingPathExtension directory:directory]];
+        }
     }
+    [effects sortUsingComparator:^NSComparisonResult(CLEffect *a, CLEffect *b) {
+        return [a.name localizedStandardCompare:b.name];
+    }];
+    _effects = effects;
 
-    CLEffect *effect = [self.effects objectAtIndex:indexPath.row];
-    effect.cell = cell;
+    _selectedEffects = [NSMutableArray array];
+    for (NSDictionary *dictionary in self.settingsController.effects) {
+        CLEffect *effect = [self effectForDictionary:dictionary];
+        if (effect) [_selectedEffects addObject:effect];
+    }
+}
 
+- (CLEffect *)effectForDictionary:(NSDictionary *)dictionary
+{
+    for (CLEffect *effect in _effects) {
+        if ([effect matchesDictionary:dictionary]) return effect;
+    }
+    return nil;
+}
+
+/// Marks the effects the tweak could not run.
+- (void)loadErrors
+{
+    for (NSDictionary *result in [NSArray arrayWithContentsOfFile:CYLINDER_ERROR_FILE]) {
+        [self effectForDictionary:result].broken = [result[ErrorBrokenKey] boolValue];
+    }
+    [_tableView reloadData];
+}
+
+- (void)saveEffects
+{
+    NSMutableArray<NSDictionary *> *effects = [NSMutableArray arrayWithCapacity:_selectedEffects.count];
+    for (CLEffect *effect in _selectedEffects) {
+        [effects addObject:@{PrefsEffectKey: effect.name, PrefsEffectDirKey: effect.directory}];
+    }
+    self.settingsController.effects = effects;
+}
+
+- (void)clear:(id)sender
+{
+    [_selectedEffects removeAllObjects];
+    [_tableView reloadData];
+    [self saveEffects];
+}
+
+#pragma mark - Table
+
+- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section
+{
+    return _effects.count;
+}
+
+- (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section
+{
+    return @"WARNING: combining certain 3D effects may cause lag";
+}
+
+- (void)updateCell:(UITableViewCell *)cell forEffect:(CLEffect *)effect
+{
     cell.textLabel.text = effect.name;
     cell.detailTextLabel.text = effect.directory;
-    [self setCellIcon:cell effect:effect];
+    cell.imageView.image = effect.broken ? [UIImage imageNamed:@"error" inBundle:[NSBundle bundleForClass:self.class] compatibleWithTraitCollection:nil] : nil;
 
-    cell.numberLabel.text = effect.selected ? [NSString stringWithFormat:@"%lu", ([self.selectedEffects indexOfObject:effect] + 1)] : @"";
+    NSUInteger index = [_selectedEffects indexOfObjectIdenticalTo:effect];
+    UILabel *number = (UILabel *)cell.accessoryView;
+    number.text = index == NSNotFound ? nil : [NSString stringWithFormat:@"%lu", (unsigned long)index + 1];
+    [number sizeToFit];
+}
 
+- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath
+{
+    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"Effect"];
+    if (!cell) {
+        cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"Effect"];
+        cell.textLabel.adjustsFontSizeToFitWidth = YES;
+        UILabel *number = [UILabel new];
+        number.font = [UIFont systemFontOfSize:17];
+        number.textColor = UIColor.systemBlueColor;
+        cell.accessoryView = number;
+    }
+    [self updateCell:cell forEffect:_effects[indexPath.row]];
     return cell;
 }
 
-- (void) tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath
+- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath
 {
-    if (!tableView.isEditing)
-    {
-        // deselect old one
-        [tableView deselectRowAtIndexPath:indexPath animated:true];
+    [tableView deselectRowAtIndexPath:indexPath animated:YES];
 
-        CLEffect *effect = [self.effects objectAtIndex:indexPath.row];
-        effect.selected = !effect.selected;
+    CLEffect *effect = _effects[indexPath.row];
+    if ([_selectedEffects containsObject:effect]) [_selectedEffects removeObject:effect];
+    else [_selectedEffects addObject:effect];
 
-        if(effect.selected)
-        {
-            [self.selectedEffects addObject:effect];
-            CLEffect *e = [self.selectedEffects objectAtIndex: self.selectedEffects.count-1];
-            CLAlignedTableViewCell *cell = (CLAlignedTableViewCell *)e.cell;
-            cell.numberLabel.text = [NSString stringWithFormat:@"%lu",  self.selectedEffects.count];
-        }
-        else
-        {
-            effect.cell.numberLabel.text = @"";
-            [self.selectedEffects removeObject:effect];
-        }
-
-        [self updateSettings];
+    // Removing one renumbers those after it.
+    for (NSIndexPath *visible in tableView.indexPathsForVisibleRows) {
+        [self updateCell:[tableView cellForRowAtIndexPath:visible] forEffect:_effects[visible.row]];
     }
-}
-
--(void)updateSettings
-{
-    // make the title changes
-    CylinderSettingsListController *ctrl = (CylinderSettingsListController*)self.parentController;
-    ctrl.selectedEffects = self.selectedEffects;
+    [self saveEffects];
 }
 
 @end
-
-#define ERROR_DIR @"/var/mobile/Library/Logs/Cylinder/.errornotify"
-
-static void luaErrorNotification()
-{
-    CLEffectsController *self = sharedController;
-    if(!self) return;
-    BOOL isDir;
-    if(![NSFileManager.defaultManager fileExistsAtPath:ERROR_DIR isDirectory:&isDir] || isDir) return;
-
-    BOOL changed = false;
-    NSArray *errors = [NSArray arrayWithContentsOfFile:ERROR_DIR];
-    for(NSDictionary *effectDict in errors)
-    {
-        NSString *name = [effectDict valueForKey:PrefsEffectKey];
-        NSString *folder = [effectDict valueForKey:PrefsEffectDirKey];
-        CLEffect *effect = [self effectWithName:name inDirectory:folder];
-        BOOL broken = [[effectDict valueForKey:@"broken"] boolValue];
-
-        if(broken && !effect.broken) changed = true;
-
-        effect.broken = broken;
-
-        [self setCellIcon:effect.cell effect:effect];
-    }
-    if(changed) [[self view] reloadData];
-}
-
-static __attribute__((constructor)) void __wbsInit() {
-
-    CFNotificationCenterRef r = CFNotificationCenterGetDarwinNotifyCenter();
-    CFNotificationCenterAddObserver(r, NULL, (CFNotificationCallback)luaErrorNotification, (CFStringRef)@"luaERROR", NULL, CFNotificationSuspensionBehaviorCoalesce);
-}

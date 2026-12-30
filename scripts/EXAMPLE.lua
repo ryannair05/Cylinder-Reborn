@@ -44,9 +44,6 @@ end
 
 
 print("blah blah blah") --> writes blah blah blah to ~mobile/Library/Logs/Cylinder/print.log
-popup("blah blah blah") --> makes a popup with the message: blah blah blah (for easy debugging)
-                        -- WARNING: if you aren't careful there will be 1,000,000 popups appearing,
-                        -- so make sure you only call this once
 
 dofile("file.lua") --> runs the lua file like a function and returns whatever it returns
 
@@ -76,8 +73,8 @@ view.alpha = 1 --> completely opaque
 
 view.x
 view.y
-view.width
-view.height
+view.width  --> width and height are the view's own size,
+view.height --> no matter what this effect or another one did to it
 
 view:center() --> view.x + view.width/2, view.y + view.height/2 in one call:
               --  local x, y = icon:center()

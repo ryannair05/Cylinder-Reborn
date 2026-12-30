@@ -46,6 +46,9 @@ struct CylinderEntry {
     CGFloat savedAlpha;
     /// SpringBoard's frame when the entry joined the session, which stale geometry reads return.
     CGRect baseFrame;
+    /// The view's own size, which scripts read as `width` and `height`. Effects never change it, so every script in a
+    /// combination measures the same page and icons, whatever the ones before it did to them.
+    CGSize size;
     /// Properties whose layer shows a Cylinder value.
     CylinderDirtyFlags dirty;
     /// Properties the current frame has staged.
@@ -57,11 +60,10 @@ struct CylinderEntry {
     /// UIView's frame is recomputed from the layer on every call, so geometry reads share one per frame.
     BOOL hasCachedFrame;
     CGRect cachedFrame;
-    /// The frame's size before the transform's scale, valid while the cached frame is.
-    BOOL hasCachedSize;
-    CGSize cachedSize;
     CylinderHandle viewHandle;
     CylinderHandle layerHandle;
+    /// The view's layers draw antialiased edges, which a transform that tilts or rotates them needs.
+    BOOL antialiased;
 };
 
 /// Per-page state for one scroll session. The page's icon views are retained so entries never dangle.
@@ -69,6 +71,7 @@ struct CylinderEntry {
 @public
     CylinderEntry _page;
     CylinderEntry *_entries;
+    CylinderEntry **_iconOrder;
     NSUInteger _count;
 }
 
@@ -84,14 +87,14 @@ struct CylinderEntry {
 /// Undoes the changes on every page that `frame` did not run an effect on, keeping their sessions.
 + (void)restoreContextsOutsideFrame:(NSUInteger)frame;
 /// SpringBoard is about to lay `page` out again, which invalidates the geometry its context saved, so the
-/// page is restored and released. The next frame starts it from the new layout.
-+ (void)pageWillLayOutIcons:(SBIconListView *)page;
+/// page is restored and released. The next frame starts it from the new layout. Returns whether it had a context.
++ (BOOL)pageWillLayOutIcons:(SBIconListView *)page;
 
 /// The page-coordinator frame that last ran an effect on the page.
 @property (nonatomic) NSUInteger lastFrame;
 
 /// Synchronises entries with the page's icon views before an effect runs. Reads of properties the
-/// previous frame changed return their saved values until the effect stages them again.
+/// previous frame changed return their saved values until the effect stages them again. -finishFrame must follow.
 - (void)prepareForFrame;
 /// Commits the frame's staged values and restores every property the frame left untouched.
 - (void)finishFrame;
@@ -104,6 +107,12 @@ struct CylinderEntry {
 - (void)subviewWillLeave:(UIView *)subview;
 /// SpringBoard added a subview to the page, which the next frame adopts.
 - (void)subviewDidJoin;
+/// SpringBoard is moving `iconView` to another superview. Icon views can leave from outside their page,
+/// such as the container they fly in from after an unlock, so this catches what -subviewWillLeave: cannot.
++ (void)iconViewWillMove:(UIView *)iconView;
+
+/// How much the effect multiplied `view`'s opacity, page included, so a flight to it can fade along.
+- (CGFloat)effectAlphaOfView:(UIView *)view;
 
 /// Grid metrics are stable for a scroll session, so SpringBoard's layout queries run once.
 @property (nonatomic, readonly) NSUInteger maximumIconCount;
@@ -113,11 +122,15 @@ struct CylinderEntry {
 /// Resolves `entry`'s grid cell from SpringBoard, or from its position in icon order before iOS 14.
 void CylinderEntryLoadGridCoordinate(CylinderEntry *entry);
 
+@end
+
 /// Entries for the page's SBIconViews in SpringBoard's icon order, which is how scripts index icons.
 /// The buffer stays valid until the page's icon views change.
-- (CylinderEntry *_Nonnull *_Nonnull)iconEntriesWithCount:(NSUInteger *)count NS_RETURNS_INNER_POINTER;
-
-@end
+static inline CylinderEntry *_Nonnull *_Nonnull CylinderContextIconEntries(__unsafe_unretained CylinderPageContext *context, NSUInteger *count)
+{
+    *count = context->_count;
+    return context->_iconOrder;
+}
 
 /// Returns the layer's current transform without reading it back after the frame's first access.
 CATransform3D CylinderEntryTransform(CylinderEntry *entry);
@@ -128,8 +141,6 @@ CGFloat CylinderEntryAlpha(CylinderEntry *entry);
 void CylinderEntrySetAlpha(CylinderEntry *entry, CGFloat alpha);
 /// The view's frame as the effect sees it, cached for the rest of the frame.
 CGRect CylinderEntryFrame(CylinderEntry *entry);
-/// The frame's size divided by the transform's scale, which scripts read as `width` and `height`.
-CGSize CylinderEntrySize(CylinderEntry *entry);
 
 /// Screen metrics are read once per scroll session instead of on every transform operation.
 extern CGSize CylinderScreenSize;

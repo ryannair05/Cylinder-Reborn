@@ -9,57 +9,62 @@
 
 static BOOL _enabled;
 
-
+/// Each change below undoes part of the page's effect, which the next commit would otherwise show unanimated
+/// for as long as no scroll frame arrives, such as when a fly-in ends under a finger held still.
 %hook SBIconListView
 - (void)willRemoveSubview:(UIView *)subview
 {
-    [[CylinderPageContext existingContextForPage:self] subviewWillLeave:subview];
+    CylinderPageContext *context = [CylinderPageContext existingContextForPage:self];
+    [context subviewWillLeave:subview];
+    if (context) CylinderActiveFolderScrollNeedsReapply();
     %orig;
 }
 
 - (void)didAddSubview:(UIView *)subview
 {
     %orig;
-    [[CylinderPageContext existingContextForPage:self] subviewDidJoin];
+    CylinderPageContext *context = [CylinderPageContext existingContextForPage:self];
+    [context subviewDidJoin];
+    if (context) CylinderActiveFolderScrollNeedsReapply();
 }
 
 - (void)setIconsNeedLayout
 {
-    [CylinderPageContext pageWillLayOutIcons:self];
+    if ([CylinderPageContext pageWillLayOutIcons:self]) CylinderActiveFolderScrollNeedsReapply();
     %orig;
 }
 %end
 
-%group LegacyPageHooks
+%hook SBIconView
+- (void)willMoveToSuperview:(UIView *)superview
+{
+    if (superview != self.superview) [CylinderPageContext iconViewWillMove:self];
+    %orig;
+}
+%end
+
+/// The App Library and Control Center show their icons in folder views too, but scroll them down, where no effect applies.
+static BOOL CylinderPagesSideways(UIScrollView *scrollView)
+{
+    return scrollView.contentSize.height <= CGRectGetHeight(scrollView.bounds);
+}
+
 %hook SBFolderView
--(void)scrollViewDidScroll:(SBIconScrollView *)scrollView
+- (void)scrollViewDidScroll:(SBIconScrollView *)scrollView
 {
     %orig;
-    if(!_enabled) return;
+    if (!_enabled || !CylinderPagesSideways(scrollView)) return;
 
-    _enabled = CylinderHandleLegacyFolderScroll(self, scrollView);
+    _enabled = CylinderHandleFolderScroll(self, scrollView);
     if (!_enabled) CylinderFinishActiveFolderScroll();
 }
-%end
 %end
 
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wunguarded-availability-new"
 
-%group ModernPageHooks
-%hook SBFolderView
--(void)scrollViewDidScroll:(SBIconScrollView *)scrollView
-{
-    %orig;
-    if(!_enabled) return;
-
-    _enabled = CylinderHandleModernFolderScroll(self, scrollView);
-    if (!_enabled) CylinderFinishActiveFolderScroll();
-}
-%end
-%end
-
-%group ModernTransitionHooks
+/// Keeps the icon or folder that flies back to the Home Screen on its icon while the page scrolls.
+%group TransitionHooks
 %hook SBIconView
 - (void)prepareToCrossfadeImageWithView:(UIView *)view
                             anchorPoint:(CGPoint)anchorPoint
@@ -67,6 +72,12 @@ static BOOL _enabled;
 {
     %orig;
     if (options & SBIconViewCrossfadeOptionMasksCorners) CylinderTransitionPrepared(self);
+}
+
+- (void)cleanupAfterCrossfade
+{
+    CylinderTransitionWillCleanup(self);
+    %orig;
 }
 %end
 
@@ -77,40 +88,41 @@ static BOOL _enabled;
     %orig;
 }
 %end
-%end
 
-%group TransitionCleanupHooks
-%hook SBIconView
-- (void)cleanupAfterCrossfade
+%hook SBFolderIconZoomAnimator
+- (void)_setupMatchMoveAnimation
 {
-    CylinderTransitionWillCleanup(self);
+    %orig;
+    CylinderTransitionFolderPrepared(self);
+}
+
+- (void)_cleanupAnimation
+{
+    CylinderTransitionFolderWillCleanup(self);
     %orig;
 }
 %end
 %end
 
-#pragma clang diagnostic pop
-
-%group ModernVisibilityHooks
+/// SpringBoard only builds the icons on screen, but an effect can show any icon of a page in view. The extra width
+/// counts the next page as in view once a swipe has settled, so its icons are built then instead of in the first
+/// frame of the next swipe, which took more than one frame's time.
+%group VisibilityHooks
 %hook SBFolderView
 - (SBIconVisibilityHandling)iconVisibilityHandling
 {
-    return SBIconVisibilityHandlingNone;
+    return _enabled && CylinderPagesSideways(self.scrollView) ? SBIconVisibilityHandlingNone : %orig;
 }
-%end
-%end
 
-#ifndef THEOS_PACKAGE_INSTALL_PREFIX
-%group LegacyVisibilityHooks
-%hook SBFolderView 
--(void)updateVisibleColumnRangeWithTotalLists:(NSUInteger)arg1 columnsPerList:(NSUInteger)arg2 iconVisibilityHandling:(SBIconVisibilityHandling)arg3
+- (CGFloat)additionalScrollWidthToKeepVisibleInOneDirection
 {
-    %orig(arg1, arg2, SBIconVisibilityHandlingNone);
+    CGFloat width = %orig;
+    return _enabled && CylinderPagesSideways(self.scrollView) ? width + 1 : width;
 }
+%end
+%end
 
-%end
-%end
-#endif
+#pragma clang diagnostic pop
 
 static void loadPrefs(void)
 {
@@ -135,16 +147,6 @@ static void loadPrefs(void)
     }
 }
 
-static void CylinderPerformWhenScrollingEnds(SBFolderView *folderView, __unused SEL selector, dispatch_block_t completion) API_AVAILABLE(ios(11.0));
-static void CylinderPerformWhenScrollingEnds(SBFolderView *folderView, __unused SEL selector, dispatch_block_t completion)
-{
-    if ([folderView isScrolling]) {
-        [folderView _addScrollingCompletionBlock:completion];
-    } else {
-        completion();
-    }
-}
-
 static void CylinderPreferencesChanged(__unused CFNotificationCenterRef center,
                                        __unused void *observer,
                                        __unused CFStringRef name,
@@ -160,39 +162,19 @@ static void CylinderPreferencesChanged(__unused CFNotificationCenterRef center,
 -(void)applicationDidFinishLaunching:(id)application 
 {
     %orig;
-	loadPrefs();
+    loadPrefs();
 }
 %end
 
 %ctor{
     %init;
 
-    if (@available(iOS 11, *)) {
-        class_addMethod(objc_getClass("SBFolderView"),
-                        @selector(performWhenScrollingEndsUsingBlock:),
-                        (IMP)CylinderPerformWhenScrollingEnds,
-                        "v@:@?");
+    if (@available(iOS 13, *)) {
+        %init(VisibilityHooks);
     }
-
-
     if (@available(iOS 14, *)) {
-        %init(ModernPageHooks);
-        %init(ModernTransitionHooks);
-        %init(TransitionCleanupHooks);
-    } else {
-        %init(LegacyPageHooks);
+        %init(TransitionHooks);
     }
-
-    if (@available(iOS 15, *)) {
-        %init(ModernVisibilityHooks);
-    }
-    #ifndef THEOS_PACKAGE_INSTALL_PREFIX
-    // SpringBoard added this method in iOS 13.
-    else if (@available(iOS 13, *)) {
-        %init(LegacyVisibilityHooks);
-    }
-    #endif
-
 
     CFNotificationCenterRef r = CFNotificationCenterGetDarwinNotifyCenter();
     CFNotificationCenterAddObserver(r, NULL, CylinderPreferencesChanged, (CFStringRef)kCylinderSettingsChanged, NULL, CFNotificationSuspensionBehaviorCoalesce);

@@ -1,95 +1,153 @@
 #import "luastuff.h"
-#include <libgen.h>
+#import <os/log.h>
+#import <sys/stat.h>
 #import "../lua/lualib.h"
-// #import "macros.h"
 #import "lua_UIView.h"
 #import <libroot.h>
 
-#define LOG_DIR @"/var/mobile/Library/Logs/Cylinder/"
-#define LOG_PATH "errors.log"
-#define PRINT_PATH "print.log"
+static lua_State *state;
 
-static lua_State *L = NULL;
+/// Registry references to each loaded script's function, read on every frame, and the settings' entry for it.
+static int *functions;
+static NSUInteger functionCount;
+static NSMutableArray<NSDictionary *> *functionScripts;
+static BOOL randomized;
 
-/// Registry references to each loaded script's function, read on every frame.
-static int *_scripts = NULL;
-static NSUInteger _scriptCount = 0;
-static NSMutableArray *_scriptNames = nil;
-BOOL _randomize;
+#pragma mark - Logs
 
-static int l_loadfile_override(lua_State *L);
-static int l_print(lua_State *L);
-static int l_subviews(lua_State *L);
-static int l_popup(lua_State *L);
-
-static void write_error(const char *error);
-static void write_file(const char *msg, const char *filename);
-
-/// Scripts run inside SpringBoard, so they get no io or package library (which can load native code)
-/// and none of these os functions.
-static const char *OS_DANGER[] = {
-    "exit",
-    "setlocale",
-    "remove",
-    "tmpname",
-    "rename",
-    "execute",
-    NULL
-};
-
-static void remove_script(NSUInteger index)
+static void write_log(const char *file, const char *message)
 {
-    luaL_unref(L, LUA_REGISTRYINDEX, _scripts[index]);
-    memmove(&_scripts[index], &_scripts[index + 1], (_scriptCount - index - 1) * sizeof(int));
-    _scriptCount--;
-    [_scriptNames removeObjectAtIndex:index];
+    os_log(OS_LOG_DEFAULT, "Cylinder %{public}s: %{public}s", file, message);
+
+    mkdir(CYLINDER_LOG_DIR, 0755);
+    char path[PATH_MAX];
+    snprintf(path, sizeof(path), CYLINDER_LOG_DIR "/%s", file);
+    FILE *log = fopen(path, "a");
+    if (!log) return;
+
+    char date[32];
+    time_t now = time(NULL);
+    strftime(date, sizeof(date), "[%Y-%m-%d %H:%M:%S]", localtime(&now));
+    fprintf(log, "%s %s\n", date, message);
+    fclose(log);
 }
 
-static NSDictionary *gen_error_dict(NSString *script, BOOL broken)
+static void write_error(const char *message)
 {
-    NSArray *components = script.pathComponents;
-    NSString *folder = [components objectAtIndex:0];
-    NSString *name = [components objectAtIndex:1];
-    NSNumber *nsbroken = [NSNumber numberWithBool:broken];
-    return [NSDictionary dictionaryWithObjectsAndKeys:
-        folder, PrefsEffectDirKey,
-        name, PrefsEffectKey,
-        nsbroken, @"broken",
-        nil];
+    write_log("errors.log", message);
 }
 
-static void error_notification(NSArray *errors)
+/// Settings marks the scripts that failed.
+static void report_scripts(NSArray<NSDictionary *> *scripts)
 {
-    NSData *data = [NSPropertyListSerialization dataWithPropertyList:errors format:NSPropertyListBinaryFormat_v1_0 options:0 error:NULL];
-    if(data)
-    {
-        [data writeToFile:LOG_DIR".errornotify" atomically:true];
-        CFNotificationCenterRef r = CFNotificationCenterGetDarwinNotifyCenter();
-        CFNotificationCenterPostNotification(r, CFSTR("luaERROR"), NULL, NULL, true);
+    [scripts writeToFile:CYLINDER_ERROR_FILE atomically:YES];
+    CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(), (CFStringRef)kCylinderScriptErrors, NULL, NULL, YES);
+}
+
+static NSDictionary *script_result(NSDictionary *script, BOOL broken)
+{
+    NSMutableDictionary *result = [script mutableCopy];
+    result[ErrorBrokenKey] = @(broken);
+    return result;
+}
+
+#pragma mark - Lua functions
+
+/// Joins its arguments with tabs, as Lua's own print does.
+static int l_print(lua_State *L)
+{
+    const int count = lua_gettop(L);
+    luaL_Buffer line;
+    luaL_buffinit(L, &line);
+    for (int i = 1; i <= count; i++) {
+        if (i > 1) luaL_addchar(&line, '\t');
+        luaL_tolstring(L, i, NULL);
+        luaL_addvalue(&line);
     }
+    luaL_pushresult(&line);
+    write_log("print.log", lua_tostring(L, -1));
+    return 0;
 }
+
+/// Writes the path of a file in one of /Library/Cylinder's folders into `out`, which holds PATH_MAX bytes. libroot
+/// resolves the jailbreak root on rootful, rootless and roothide.
+static const char *script_path(char *out, const char *folder, const char *file)
+{
+    char relative[PATH_MAX];
+    snprintf(relative, sizeof(relative), "/Library/Cylinder/%s/%s", folder, file);
+    return libroot_dyn_jbrootpath(relative, out);
+}
+
+/// `dofile` and `loadfile` for one script: paths start at its folder. The upvalues are Lua's own function and the folder.
+static int l_load_relative(lua_State *L)
+{
+    char path[PATH_MAX];
+    lua_pushstring(L, script_path(path, lua_tostring(L, lua_upvalueindex(2)), luaL_checkstring(L, 1)));
+    lua_replace(L, 1);
+    lua_pushvalue(L, lua_upvalueindex(1));
+    lua_insert(L, 1);
+    lua_call(L, lua_gettop(L) - 1, LUA_MULTRET);
+    return lua_gettop(L);
+}
+
+/// Steps through a page's icons directly instead of indexing the page through its metamethod.
+static int l_next_icon(lua_State *L)
+{
+    CylinderHandle *page = l_check_handle(L, 1);
+    const lua_Integer index = luaL_checkinteger(L, 2);
+
+    NSUInteger count;
+    CylinderEntry **icons = CylinderContextIconEntries(page->entry->context, &count);
+    if ((lua_Unsigned)index >= count) return 0;
+    lua_pushinteger(L, index + 1);
+    l_push_handle(L, &icons[index]->viewHandle);
+    return 2;
+}
+
+/// `for i, icon in subviews(page)`. A table works too, as with ipairs.
+static int l_subviews(lua_State *L)
+{
+    if (lua_istable(L, 1)) {
+        lua_getglobal(L, "ipairs");
+        lua_pushvalue(L, 1);
+        lua_call(L, 1, 3);
+        return 3;
+    }
+    CylinderHandle *page = l_check_handle(L, 1);
+    if (page->entry != &page->entry->context->_page) return luaL_error(L, "subviews needs a page");
+    lua_pushcfunction(L, l_next_icon);
+    lua_pushvalue(L, 1);
+    lua_pushinteger(L, 0);
+    return 3;
+}
+
+/// Showed an alert before iOS 8. It does nothing now, so that old scripts which still call it keep running.
+static int l_popup(__unused lua_State *L)
+{
+    return 0;
+}
+
+#pragma mark - Loading
 
 void close_lua(void)
 {
-    if(L != NULL) lua_close(L);
-    L = NULL;
-    free(_scripts);
-    _scripts = NULL;
-    _scriptCount = 0;
-    _scriptNames = nil;
+    if (state) lua_close(state);
+    state = NULL;
+    free(functions);
+    functions = NULL;
+    functionCount = 0;
+    functionScripts = nil;
 }
 
-static void create_state(void)
+static lua_State *create_state(void)
 {
-    //create state
-    L = luaL_newstate();
+    lua_State *L = luaL_newstate();
 
-    //load libraries
+    // Scripts run inside SpringBoard, so they get no io or package library (which can load native code)
+    // and none of these os functions.
     luaL_openselectedlibs(L, ~(LUA_IOLIBK | LUA_LOADLIBK), 0);
-
     lua_getglobal(L, LUA_OSLIBNAME);
-    for(const char **name = OS_DANGER; *name; name++)
-    {
+    for (const char **name = (const char *[]){"exit", "setlocale", "remove", "tmpname", "rename", "execute", NULL}; *name; name++) {
         lua_pushnil(L);
         lua_setfield(L, -2, *name);
     }
@@ -100,344 +158,114 @@ static void create_state(void)
     // incrementally, so a full collection cannot stall one frame.
     lua_gc(L, LUA_GCGEN);
 
-    // LuaJIT and 64-bit OS X don't play well together http://luajit.org/install.html#embed
-    // since we're embedding in SpringBoard we don't have the luxury of using linker flags
-    // turning off the JIT fixes all the issues, unfortunately this mean C callbacks cannot be used
-    //luaL_dostring(L, "if jit and jit.arch == 'arm64' then jit.off() end");
-
-    //override certain functions
     lua_pushcfunction(L, l_print);
     lua_setglobal(L, "print");
-
-    //set globals
-    l_push_base_transform(L);
-    lua_setglobal(L, "BASE_TRANSFORM");
-
-    lua_pushcfunction(L, l_subviews);
-    lua_setglobal(L, "subviews");
-
     lua_pushcfunction(L, l_popup);
     lua_setglobal(L, "popup");
-
-    //set UIView metatable
-    l_create_uiview_metatable(L);
-
+    lua_pushcfunction(L, l_subviews);
+    lua_setglobal(L, "subviews");
+    l_push_base_transform(L);
+    lua_setglobal(L, "BASE_TRANSFORM");
     CylinderUpdateScreenMetrics();
     lua_pushnumber(L, CylinderPerspectiveDistance);
     lua_setglobal(L, "PERSPECTIVE_DISTANCE");
-
+    l_create_uiview_metatable(L);
+    return L;
 }
 
-static void changedofile(const char *folder, const char *func)
+/// Gives the chunk on top of the stack its own globals, so scripts cannot disturb each other, and paths relative to `folder`.
+static void set_environment(lua_State *L, const char *folder)
 {
-    //(), {}
-    lua_getupvalue(L, -2, 1);
-    lua_pushstring(L, func);
-    //(), {}, _ENV, func""
-    lua_gettable(L, -2);
-    lua_pushstring(L, folder);
-    //(), {}, _ENV{}, func(), folder""
-    lua_pushcclosure(L, l_loadfile_override, 2);
-    //(), {}, _ENV{}, newfunc()
-    lua_pushstring(L, func);
-    lua_pushvalue(L, -2);
-    //(), {}, _ENV{}, newfunc(), func"", newfunc()
-    lua_settable(L, -5);
-    //(), {}, _ENV{}, newfunc()
-    lua_pop(L, 2);
-    //(), {}
-}
-
-static void set_environment(const char *script)
-{
-    const char *folder = dirname((char *)script);
-    //()
     lua_newtable(L);
-    lua_newtable(L);
-    lua_pushstring(L, "__index");
-    lua_getupvalue(L, -4, 1);
-    //(), {}, {}, "__index", _ENV{}
-    lua_settable(L, -3);
-    //(), {}, {"__index":_ENV{}}
+    lua_createtable(L, 0, 1);
+    lua_pushglobaltable(L);
+    lua_setfield(L, -2, "__index");
     lua_setmetatable(L, -2);
-    //(), {}
-    changedofile(folder, "dofile");
-    changedofile(folder, "loadfile");
+    for (const char **name = (const char *[]){"dofile", "loadfile", NULL}; *name; name++) {
+        lua_getglobal(L, *name);
+        lua_pushstring(L, folder);
+        lua_pushcclosure(L, l_load_relative, 2);
+        lua_setfield(L, -2, *name);
+    }
     lua_setupvalue(L, -2, 1);
 }
 
-/// Writes the path of a file under /Library/Cylinder, given as a format and its arguments, into `out`, which
-/// holds PATH_MAX bytes. libroot resolves the jailbreak root on rootful, rootless and roothide.
-static const char *script_path(char *out, const char *format, ...)
+/// Runs a script's file, which returns the function to call on every frame. Returns a reference to it or LUA_NOREF.
+static int open_script(lua_State *L, NSDictionary *script)
 {
-    char relative[PATH_MAX];
-    int length = snprintf(relative, sizeof(relative), "/Library/Cylinder/");
-    va_list args;
-    va_start(args, format);
-    vsnprintf(relative + length, sizeof(relative) - length, format, args);
-    va_end(args);
+    const char *folder = [script[PrefsEffectDirKey] UTF8String];
+    char path[PATH_MAX];
+    script_path(path, folder, [script[PrefsEffectKey] stringByAppendingString:@".lua"].UTF8String);
 
-    return libroot_dyn_jbrootpath(relative, out);
-}
-
-static int open_script(const char *script)
-{
-    char buffer[PATH_MAX];
-    const char *path = script_path(buffer, "%s.lua", script);
-
-
-    //load our file and save the function we want to call
-    BOOL loaded = luaL_loadfile(L, path) == 0;
-    if(loaded)
-    {
-        set_environment(script);
-        loaded = lua_pcall(L, 0, 1, 0) == 0;
-
-        if(loaded && lua_isfunction(L, -1))
-        {
-            return luaL_ref(L, LUA_REGISTRYINDEX);
-        }
-        else if(!loaded)
-        {
-            write_error([NSString stringWithFormat:@"error opening %s: %s", script, lua_tostring(L, -1)].UTF8String);
-        }
-        else
-        {
-            write_error([NSString stringWithFormat:@"error opening %s: result must be a function", script].UTF8String);
+    if (luaL_loadfile(L, path) == LUA_OK) {
+        set_environment(L, folder);
+        if (lua_pcall(L, 0, 1, 0) == LUA_OK) {
+            if (lua_isfunction(L, -1)) return luaL_ref(L, LUA_REGISTRYINDEX);
+            lua_pushfstring(L, "%s: result must be a function", path);
         }
     }
-    else 
-    {
-        write_error(lua_tostring(L, -1));
-    }
-
-    lua_pop(L, 1);
-
-    return -1;
+    write_error(lua_tostring(L, -1));
+    lua_settop(L, 0);
+    return LUA_NOREF;
 }
 
-BOOL init_lua(NSArray *scripts, BOOL random)
+BOOL init_lua(NSArray<NSDictionary *> *scripts, BOOL random)
 {
-    if(scripts.count == 0) return false;
-
-    _randomize = random;
     close_lua();
-    create_state();
+    if (scripts.count == 0) return NO;
 
-    _scripts = calloc(scripts.count, sizeof(int));
-    _scriptNames = [NSMutableArray arrayWithCapacity:scripts.count];
+    randomized = random;
+    state = create_state();
+    functions = calloc(scripts.count, sizeof(int));
+    functionScripts = [NSMutableArray arrayWithCapacity:scripts.count];
 
-    NSMutableArray *errors = [NSMutableArray arrayWithCapacity:scripts.count];
-    for(NSDictionary *scriptDict in scripts)
-    {
-        NSString *script = [NSString stringWithFormat:@"%@/%@", [scriptDict valueForKey:PrefsEffectDirKey], [scriptDict valueForKey:PrefsEffectKey]];
-
-        int func = open_script(script.UTF8String);
-
-        NSMutableDictionary *errorDict = scriptDict.mutableCopy;
-        [errorDict setValue:[NSNumber numberWithBool:(func == -1)] forKey:@"broken"];
-        [errors addObject:errorDict];
-
-        if(func != -1)
-        {
-            _scripts[_scriptCount++] = func;
-            [_scriptNames addObject:script];
-        }
+    NSMutableArray<NSDictionary *> *results = [NSMutableArray arrayWithCapacity:scripts.count];
+    for (NSDictionary *script in scripts) {
+        int function = open_script(state, script);
+        [results addObject:script_result(script, function == LUA_NOREF)];
+        if (function == LUA_NOREF) continue;
+        functions[functionCount++] = function;
+        [functionScripts addObject:script];
     }
+    report_scripts(results);
 
-    error_notification(errors);
-
-    if(_scriptCount == 0 || L == NULL)
-    {
-        close_lua();
-        return false;
-    }
-    return true;
+    if (functionCount == 0) close_lua();
+    return functionCount > 0;
 }
 
-static int l_loadfile_override(lua_State *L)
-{
-    const char *file = lua_tostring(L, 1);
-    const char *subfolder = lua_tostring(L, lua_upvalueindex(2));
-
-    char buffer[PATH_MAX];
-    if(file != NULL)
-        file = script_path(buffer, "%s/%s", subfolder, file);
-
-    int top = lua_gettop(L);
-    lua_pushvalue(L, lua_upvalueindex(1));
-    lua_insert(L, 1);
-
-    if(file != NULL)
-    {
-        lua_pushstring(L, file);
-        lua_remove(L, 2);
-        lua_insert(L, 2);
-    }
-    const BOOL success = lua_pcall(L, top, 1, 0) == 0;
-    if(!success)
-    {
-        return luaL_error(L, lua_tostring(L, -1));
-    }
-    return 1;
-}
-
-//stolen from lua's print function
-static int l_concat_args(lua_State *L, const char *func_name, const char *separator)
-{
-    const int n = lua_gettop(L);  /* number of arguments */
-    int i;
-    NSMutableString *result = [NSMutableString string];
-    lua_getglobal(L, "tostring");
-    for (i=1; i<=n; i++) {
-        const char *s;
-        lua_pushvalue(L, -1);  /* function to be called */
-        lua_pushvalue(L, i);   /* value to print */
-        lua_call(L, 1, 1);
-        s = lua_tolstring(L, -1, NULL);  /* get result */
-        if (s == NULL)
-            return luaL_error(L,
-                    [NSString stringWithFormat:@"'tostring' must return a string to '%s'", func_name].UTF8String);
-        if (i>1) [result appendFormat:@"%s", separator];//luai_writestring("\t", 1);
-        [result appendFormat:@"%s", s];//luai_writestring(s, l);
-        lua_pop(L, 1);  /* pop result */
-    }
-    lua_pop(L, 1); //pop tostring()
-    lua_pushstring(L, result.UTF8String);
-    return 1;
-}
-
-static int l_print(lua_State *L)
-{
-    l_concat_args(L, "print", "\t");
-
-    write_file(lua_tostring(L, -1), "print.log");
-    return 0;
-}
-
-inline int l_popup(lua_State *L)
-{
-    l_concat_args(L, "popup", "\n");
-
-    // [[UIAlertView.alloc initWithTitle:@"Cylinder" message:[NSString stringWithUTF8String:lua_tostring(L, -1)] delegate:nil cancelButtonTitle:@"Close" otherButtonTitles:nil] show];
-
-    return 0;
-}
-
-//this is literally the same code as ipairs
-static int l_subviewsaux(lua_State *L)
-{
-    const lua_Integer i = luaL_checkinteger(L, 2) + 1;
-    lua_pushinteger(L, i);
-    lua_pushvalue(L, -1);
-    lua_gettable(L, 1);
-    return (lua_isnil(L, -1)) ? 1 : 2;
-}
-
-/// Steps through a page's icons directly instead of indexing the page through its metamethod.
-static int l_page_subviewsaux(lua_State *L)
-{
-    CylinderHandle *handle = (CylinderHandle *)lua_touserdata(L, 1);
-    const lua_Integer i = luaL_checkinteger(L, 2);
-    if(!handle) return 0;
-
-    NSUInteger count;
-    CylinderEntry **icons = [handle->entry->context iconEntriesWithCount:&count];
-    if(i < 0 || (NSUInteger)i >= count)
-    {
-        lua_pushnil(L);
-        return 1;
-    }
-    lua_pushinteger(L, i + 1);
-    l_push_handle(L, &icons[i]->viewHandle);
-    return 2;
-}
-
-static BOOL l_is_page_handle(lua_State *L, int index)
-{
-    if(lua_type(L, index) != LUA_TLIGHTUSERDATA) return NO;
-    CylinderHandle *handle = (CylinderHandle *)lua_touserdata(L, index);
-    if(!handle) return NO;
-    CylinderEntry *entry = handle->entry;
-    return handle->kind == CylinderHandleKindView && entry == &entry->context->_page;
-}
-
-static int l_subviews(lua_State *L)
-{
-    lua_pushcfunction(L, l_is_page_handle(L, 1) ? l_page_subviewsaux : l_subviewsaux);
-    lua_pushvalue(L, 1);
-    lua_pushinteger(L, 0);
-    return 3;
-}
-
-
-inline void write_error(const char *error)
-{
-    write_file(error, LOG_PATH);
-}
-
-static void write_file(const char *msg, const char *filename)
-{
-    Log(@"wrote to file %s: %s", filename, msg);
-
-    NSString *path = [LOG_DIR stringByAppendingPathComponent:[NSString stringWithUTF8String:filename]];
-
-    if(![NSFileManager.defaultManager fileExistsAtPath:path isDirectory:nil])
-    {
-        if(![NSFileManager.defaultManager fileExistsAtPath:LOG_DIR isDirectory:nil])
-            [NSFileManager.defaultManager createDirectoryAtPath:LOG_DIR withIntermediateDirectories:false attributes:nil error:nil];
-        [[NSFileManager defaultManager] createFileAtPath:path contents:nil attributes:nil];
-    }
-    NSFileHandle *fileHandle = [NSFileHandle fileHandleForWritingAtPath:path];
-    [fileHandle seekToEndOfFile];
-
-    static NSDateFormatter *dateFormatter;
-    if(!dateFormatter)
-    {
-        dateFormatter = [[NSDateFormatter alloc] init];
-        [dateFormatter setDateFormat:@"[yyyy-MM-dd HH:mm:ss] "];
-    }
-    NSString *dateStr = [dateFormatter stringFromDate:NSDate.date];
-
-    [fileHandle writeData:[dateStr dataUsingEncoding:NSUTF8StringEncoding]];
-    [fileHandle writeData:[NSData dataWithBytes:msg length:strlen(msg)]];
-    [fileHandle writeData:[NSData dataWithBytes:"\n" length:1]];
-    [fileHandle closeFile];
-}
+#pragma mark - Running
 
 /// Runs one script on the page. A failing script is removed and reported so later frames skip it.
-static BOOL manipulate_step(CylinderPageContext *context, CGFloat offset, NSUInteger funcIndex)
+static BOOL run_script(CylinderPageContext *context, CGFloat offset, NSUInteger index)
 {
-    lua_rawgeti(L, LUA_REGISTRYINDEX, _scripts[funcIndex]);
-
+    lua_State *L = state;
+    lua_rawgeti(L, LUA_REGISTRYINDEX, functions[index]);
     l_push_handle(L, &context->_page.viewHandle);
     lua_pushnumber(L, offset);
     lua_pushnumber(L, CylinderScreenSize.width);
     lua_pushnumber(L, CylinderScreenSize.height);
-
     if (lua_pcall(L, 4, 0, 0) == LUA_OK) return YES;
 
     write_error(lua_tostring(L, -1));
     lua_pop(L, 1);
-    NSDictionary *error = gen_error_dict([_scriptNames objectAtIndex:funcIndex], true);
-    error_notification([NSArray arrayWithObject:error]);
-    remove_script(funcIndex);
+    report_scripts(@[script_result(functionScripts[index], YES)]);
+
+    luaL_unref(L, LUA_REGISTRYINDEX, functions[index]);
+    functionCount--;
+    memmove(&functions[index], &functions[index + 1], (functionCount - index) * sizeof(int));
+    [functionScripts removeObjectAtIndex:index];
     return NO;
 }
 
 BOOL manipulate(CylinderPageContext *context, CGFloat offset, u_int32_t rand)
 {
-    if(_randomize)
-    {
-        while(_scriptCount > 0 && !manipulate_step(context, offset, rand % _scriptCount));
-    }
-    else
-    {
-        for(NSUInteger i = 0; i < _scriptCount;)
-        {
+    if (randomized) {
+        while (functionCount > 0 && !run_script(context, offset, rand % functionCount));
+    } else {
+        for (NSUInteger i = 0; i < functionCount;) {
             // A failed script is removed, which shifts the next script into index i.
-            if(manipulate_step(context, offset, i)) i++;
+            if (run_script(context, offset, i)) i++;
         }
     }
-    return _scriptCount > 0;
+    return functionCount > 0;
 }

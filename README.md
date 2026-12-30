@@ -24,7 +24,7 @@ Objective-C is necessary. A noob-friendly tutorial can be found [here](https://g
 
 Custom scripts can be submitted to [/r/cylinder](http://reddit.com/r/cylinder).
 
-If you want to make your own effects, check out [any of the 53 scripts that are bundled with Cylinder](https://github.com/ryannair05/Cylinder-Reborn/tree/master/scripts).
+If you want to make your own effects, check out [any of the scripts that are bundled with Cylinder](https://github.com/ryannair05/Cylinder-Reborn/tree/master/scripts).
 If you need more in-depth documentation you can check out [EXAMPLE.lua](https://github.com/ryannair05/Cylinder-Reborn/blob/master/scripts/EXAMPLE.lua) as well.
 Once you've made your own effect, make a folder with
 your name in /Library/Cylinder on your phone (like

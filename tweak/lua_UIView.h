@@ -11,3 +11,9 @@ static inline void l_push_handle(lua_State *L, CylinderHandle *handle)
 {
     lua_pushlightuserdata(L, handle);
 }
+
+static inline CylinderHandle *l_check_handle(lua_State *L, int index)
+{
+    luaL_checktype(L, index, LUA_TLIGHTUSERDATA);
+    return lua_touserdata(L, index);
+}

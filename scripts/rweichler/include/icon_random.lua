@@ -31,7 +31,7 @@ local function init(len)
 end
 
 local function make_progress_table(mag, max)
-    local inc = (1 - mag)/(max - 1)
+    local inc = max > 1 and (1 - mag)/(max - 1) or 0
     local first = mag/2
     local tbl = {}
     for i=0,max-1 do

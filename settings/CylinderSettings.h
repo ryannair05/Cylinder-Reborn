@@ -2,10 +2,14 @@
 #import <Preferences/PSSpecifier.h>
 #import "CLEffect.h"
 
-@interface CylinderSettingsListController: PSListController
-@property (nonatomic, retain, readonly) NSUserDefaults *settings;
-- (void)setSelectedEffects:(NSArray *)effects;
--(void)setSelectedFormula:(NSString *)formula;
--(void)setFormulas:(NSDictionary *)formulas;
-- (void)writeSettings;
+/// A table that looks like the main page's.
+UITableView *CLSettingsTableView(id<UITableViewDataSource, UITableViewDelegate> controller);
+
+@interface CylinderSettingsListController : PSListController
+/// The effects in use, as the settings store them.
+@property (nonatomic, copy) NSArray<NSDictionary *> *effects;
+/// Saved combinations of effects by name.
+@property (nonatomic, copy) NSDictionary<NSString *, NSArray<NSDictionary *> *> *formulas;
+/// The formula whose effects are in use. Setting it puts them into use.
+@property (nonatomic, copy) NSString *selectedFormula;
 @end

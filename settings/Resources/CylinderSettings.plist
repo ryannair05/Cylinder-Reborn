@@ -35,6 +35,8 @@
 			<string>com.ryannair05.cylinder</string>
 			<key>detail</key>
 			<string>CLEffectsController</string>
+			<key>get</key>
+			<string>effectNames:</string>
 			<key>id</key>
 			<string>effect</string>
 			<key>key</key>
@@ -103,18 +105,26 @@
 			<string>Donate</string>
 		</dict>
 		<dict>
+			<key>action</key>
+			<string>visitRyan:</string>
+			<key>cell</key>
+			<string>PSButtonCell</string>
 			<key>cellClass</key>
-			<string>CLTwitterCell</string>
+			<string>CLLinkCell</string>
 			<key>label</key>
 			<string>Ryan Nair</string>
 			<key>accountName</key>
 			<string>ryannair05</string>
+			<key>icon</key>
+			<string>ryannair05.png</string>
 		</dict>
 		<dict>
 			<key>action</key>
 			<string>visitTwitter:</string>
 			<key>cell</key>
 			<string>PSButtonCell</string>
+			<key>cellClass</key>
+			<string>CLLinkCell</string>
 			<key>label</key>
 			<string>@rweichler</string>
             <key>icon</key>
@@ -125,6 +135,8 @@
 			<string>visitGithub:</string>
 			<key>cell</key>
 			<string>PSButtonCell</string>
+			<key>cellClass</key>
+			<string>CLLinkCell</string>
 			<key>label</key>
 			<string>SOURCE_CODE</string>
             <key>icon</key>
@@ -135,6 +147,8 @@
 			<string>visitReddit:</string>
 			<key>cell</key>
 			<string>PSButtonCell</string>
+			<key>cellClass</key>
+			<string>CLLinkCell</string>
 			<key>label</key>
             <string>R_CYLINDER</string>
             <key>icon</key>
@@ -145,6 +159,8 @@
 			<string>visitBarrel:</string>
 			<key>cell</key>
 			<string>PSButtonCell</string>
+			<key>cellClass</key>
+			<string>CLLinkCell</string>
 			<key>label</key>
             <string>BARREL</string>
             <key>icon</key>
