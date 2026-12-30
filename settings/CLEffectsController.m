@@ -1,7 +1,9 @@
 #import "CLEffectsController.h"
 #import "../Defines.h"
 #import "CylinderSettings.h"
+#if !TARGET_OS_SIMULATOR
 #import <libroot.h>
+#endif
 
 @implementation CLEffectsController {
     UITableView *_tableView;
@@ -45,7 +47,11 @@ static void CLScriptErrorsChanged(__unused CFNotificationCenterRef center, void 
 /// The tweak reads the scripts from the same place: script_path() in luastuff.m.
 static NSString *CLScriptsDirectory(void)
 {
+#if TARGET_OS_SIMULATOR
+    return [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Cylinder"];
+#else
     return JBROOT_PATH_NSSTRING(@"/Library/Cylinder");
+#endif
 }
 
 - (void)loadEffects

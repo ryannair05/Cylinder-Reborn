@@ -1,5 +1,6 @@
 #import "CylinderPageCoordinator.h"
 
+#import "CylinderDebug.h"
 #import "CylinderPageContext.h"
 #import "CylinderTransitionCoordinator.h"
 #import "luastuff.h"
@@ -20,8 +21,39 @@ static BOOL CylinderReapplyRequested;
 /// The session that has a re-apply waiting for the end of the current transaction, or 0.
 static NSUInteger CylinderReapplySession;
 
-void CylinderFinishActiveFolderScroll(void)
+/// Debug build bookkeeping for the active session.
+static CFTimeInterval CylinderSessionStartTime;
+static CFTimeInterval CylinderLastFrameTime;
+static NSUInteger CylinderSessionFrames;
+static BOOL CylinderSessionLoggedNonUserFrame;
+static CFTimeInterval CylinderSessionLastStuckLog;
+
+#if CYLINDER_DEBUG_ENABLED
+NSString *CylinderDebugSessionDescription(void)
 {
+    SBFolderView *folderView = CylinderActiveFolderView;
+    if (!folderView) return @"no active session";
+    CFTimeInterval now = CACurrentMediaTime();
+    return [NSString stringWithFormat:@"session gen=%lu age=%.2fs frames=%lu lastFrame=%.2fs ago %@",
+            (unsigned long)CylinderSession, now - CylinderSessionStartTime, (unsigned long)CylinderSessionFrames,
+            now - CylinderLastFrameTime, CylinderDebugDescribeFolderScrollState(folderView)];
+}
+
+void CylinderDebugCoordinatorTick(void)
+{
+    if (!CylinderActiveFolderView) return;
+    CFTimeInterval now = CACurrentMediaTime();
+    if (now - CylinderLastFrameTime < 1.5) return;
+    if (CylinderSessionLastStuckLog && now - CylinderSessionLastStuckLog < 10) return;
+    CylinderSessionLastStuckLog = now;
+    CylinderDebugLog(@"[session] STILL ACTIVE with no frames: %@", CylinderDebugSessionDescription());
+    CylinderDebugScanPages(@"session still active", YES);
+}
+#endif
+
+void CylinderFinishActiveFolderScroll(const char *reason)
+{
+    SBFolderView *folderView = CylinderActiveFolderView;
     CylinderSession += 1;
     CylinderActiveFolderView = nil;
 
@@ -30,6 +62,17 @@ void CylinderFinishActiveFolderScroll(void)
     for (SBIconListView *listView in pages) [listView setIconsNeedLayout];
 
     CylinderTransitionPagesRestored();
+
+    if (folderView || pages.count) {
+        CylinderDebugLog(@"[session] END reason=%s folder=%@<%p> age=%.2fs frames=%lu restoredPages=%lu newGen=%lu",
+                         reason, NSStringFromClass(folderView.class), folderView, CACurrentMediaTime() - CylinderSessionStartTime,
+                         (unsigned long)CylinderSessionFrames, (unsigned long)pages.count, (unsigned long)CylinderSession);
+#if CYLINDER_DEBUG_ENABLED
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(400 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+            CylinderDebugScanPages([NSString stringWithFormat:@"400ms after session end (%s)", reason], YES);
+        });
+#endif
+    }
 }
 
 /// Ends the session once no scroll frame arrived for 100 ms, unless SpringBoard still says it is scrolling.
@@ -41,7 +84,7 @@ static void CylinderScheduleIdleCheck(NSUInteger session)
         if (CylinderFrameGeneration != frame || [CylinderActiveFolderView isScrolling]) {
             CylinderScheduleIdleCheck(session);
         } else {
-            CylinderFinishActiveFolderScroll();
+            CylinderFinishActiveFolderScroll("idle check");
         }
     });
 }
@@ -49,22 +92,48 @@ static void CylinderScheduleIdleCheck(NSUInteger session)
 static void CylinderBeginFolderScroll(SBFolderView *folderView)
 {
     CylinderFrameGeneration += 1;
+    CylinderSessionFrames += 1;
+    if (CYLINDER_DEBUG_ENABLED) CylinderLastFrameTime = CACurrentMediaTime();
     if (CylinderActiveFolderView == folderView) return;
 
-    CylinderFinishActiveFolderScroll();
+    CylinderFinishActiveFolderScroll("new folder view began scrolling");
     CylinderActiveFolderView = folderView;
     CylinderRandomSeed = arc4random();
     CylinderUpdateScreenMetrics();
-
     NSUInteger session = CylinderSession;
+
+    CylinderSessionStartTime = CylinderLastFrameTime;
+    CylinderSessionFrames = 1;
+    CylinderSessionLoggedNonUserFrame = NO;
+    CylinderSessionLastStuckLog = 0;
+
+    BOOL scrolling = [folderView isScrolling];
+    CylinderDebugLog(@"[session] BEGIN gen=%lu end-path=%@ %@", (unsigned long)session,
+                     scrolling ? @"SpringBoard completion block" : @"idle check", CylinderDebugDescribeFolderScrollState(folderView));
+
     // SpringBoard only calls completion blocks for a scroll it knows of, not when something else moves the page.
-    if (![folderView isScrolling]) {
+    if (!scrolling) {
         CylinderScheduleIdleCheck(session);
         return;
     }
     [folderView _addScrollingCompletionBlock:^{
-        if (CylinderSession == session) CylinderFinishActiveFolderScroll();
+        CylinderDebugLog(@"[session] completion block for gen=%lu fired%@", (unsigned long)session, CylinderSession == session ? @"" : @" (stale, ignored)");
+        if (CylinderSession == session) CylinderFinishActiveFolderScroll("SpringBoard scrolling completion block");
     }];
+}
+
+/// Logs each frame on one line, and who moved the scroll view the first time a frame arrives without a finger or deceleration.
+static void CylinderLogFrame(SBFolderView *folderView, UIScrollView *scrollView)
+{
+    BOOL user = scrollView.isTracking || scrollView.isDragging || scrollView.isDecelerating;
+    CylinderDebugLog(@"[frame] gen=%lu n=%lu off=%.1f isScrolling=%d tracking=%d dragging=%d decel=%d%@",
+                     (unsigned long)CylinderSession, (unsigned long)CylinderSessionFrames, scrollView.contentOffset.x,
+                     [folderView isScrolling], scrollView.isTracking, scrollView.isDragging, scrollView.isDecelerating,
+                     user ? @"" : @" NON-USER");
+    if (!user && !CylinderSessionLoggedNonUserFrame) {
+        CylinderSessionLoggedNonUserFrame = YES;
+        CylinderDebugLog(@"[frame] first non-user frame this session, called from:%@", CylinderDebugBacktrace(16));
+    }
 }
 
 /// Runs the effect on the legacy folder's visible pages for the scroll view's current offset.
@@ -126,6 +195,7 @@ static BOOL CylinderApplyModernFrame(SBFolderView *folderView, UIScrollView *scr
         CGPoint nativePageOffset = [folderView _scrollOffsetForPageAtIndex:pageIndex];
         SBIconView *transitionTarget = CylinderTransitionTargetOnPage(listView);
         if (transitionTarget) {
+            CylinderDebugLog(@"[transition] page %ld holds transition target %@", (long)pageIndex, CylinderDebugDescribeView(transitionTarget));
             [context restoreLayout];
             CylinderTransitionCaptureBaseline(transitionTarget, nativePageOffset.x);
         }
@@ -152,6 +222,7 @@ BOOL CylinderHandleFolderScroll(SBFolderView *folderView, SBIconScrollView *scro
 {
     CylinderBeginFolderScroll(folderView);
     CylinderActiveScrollView = scrollView;
+    if (CYLINDER_DEBUG_ENABLED) CylinderLogFrame(folderView, scrollView);
     return CylinderApplyFrame(folderView, scrollView);
 }
 
@@ -180,7 +251,8 @@ void CylinderActiveFolderScrollNeedsReapply(void)
         if (!CylinderReapplyRequested || !folderView || !scrollView) return;
 
         BOOL succeeded = CylinderApplyFrame(folderView, scrollView);
+        CylinderDebugLog(@"[reapply] effect ran again between scroll frames (succeeded=%d) %@", succeeded, CylinderDebugSessionDescription());
         // The next scroll frame fails the same way and turns Cylinder off.
-        if (!succeeded) CylinderFinishActiveFolderScroll();
+        if (!succeeded) CylinderFinishActiveFolderScroll("script failed while re-applying");
     } forPhase:CylinderTransactionPhasePreCommit];
 }

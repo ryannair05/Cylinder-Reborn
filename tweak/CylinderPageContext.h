@@ -64,6 +64,8 @@ struct CylinderEntry {
     CylinderHandle layerHandle;
     /// The view's layers draw antialiased edges, which a transform that tilts or rotates them needs.
     BOOL antialiased;
+    /// Debug build: which unusual captures were already logged since the entry was attached.
+    uint8_t debugLogged;
 };
 
 /// Per-page state for one scroll session. The page's icon views are retained so entries never dangle.

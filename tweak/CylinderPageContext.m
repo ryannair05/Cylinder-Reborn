@@ -1,13 +1,22 @@
 #import "CylinderPageContext.h"
 
 #import "tweak.h"
+#import "CylinderDebug.h"
+
+#ifdef CYLINDER_SIMJECT
+extern BOOL CylinderHarnessAuditIcons;
+extern BOOL CylinderHarnessKeepOffRangePages;
+void CylinderHarnessLogLine(NSString *line);
+#endif
 
 CGSize CylinderScreenSize;
 CGFloat CylinderPerspectiveDistance;
 
 void CylinderUpdateScreenMetrics(void)
 {
+    CGSize previous = CylinderScreenSize;
     CylinderScreenSize = UIScreen.mainScreen.bounds.size;
+    if (!CGSizeEqualToSize(previous, CylinderScreenSize)) CylinderDebugLog(@"[metrics] screen %@", NSStringFromCGSize(CylinderScreenSize));
     CylinderPerspectiveDistance = (CylinderScreenSize.width + CylinderScreenSize.height) / 2;
 }
 
@@ -91,11 +100,69 @@ static void CylinderEntryReleaseChangedProperties(CylinderEntry *entry)
     entry->hasCachedFrame = NO;
 }
 
+enum {
+    CylinderDebugLoggedTransform = 1 << 0,
+    CylinderDebugLoggedAlpha = 1 << 1,
+    CylinderDebugLoggedAnimation = 1 << 2,
+    CylinderDebugLoggedForeignTransform = 1 << 3,
+    CylinderDebugLoggedForeignAlpha = 1 << 4,
+    CylinderDebugLoggedForeignPosition = 1 << 5,
+};
+
+static NSString *CylinderDebugEntryName(CylinderEntry *entry)
+{
+    BOOL page = entry == &entry->context->_page;
+    return [NSString stringWithFormat:@"%@%@ superview=%@", page ? @"page " : @"", CylinderDebugDescribeView(entry->view),
+            NSStringFromClass(entry->view.superview.class)];
+}
+
+static BOOL CylinderDebugOnce(CylinderEntry *entry, uint8_t flag)
+{
+    if (entry->debugLogged & flag) return NO;
+    entry->debugLogged |= flag;
+    return YES;
+}
+
+/// Running animations on a layer while Cylinder records its values mean SpringBoard is moving it.
+static void CylinderDebugCheckAnimations(CylinderEntry *entry, NSString *property)
+{
+    if (!CYLINDER_DEBUG_ENABLED) return;
+    NSArray<NSString *> *keys = entry->layer.animationKeys;
+    if (keys.count && CylinderDebugOnce(entry, CylinderDebugLoggedAnimation)) {
+        CylinderDebugLog(@"[capture] %@ recorded while layer animates (%@): %@", property, [keys componentsJoinedByString:@","], CylinderDebugEntryName(entry));
+    }
+}
+
+/// SpringBoard changed a property Cylinder wrote, so its value is kept rather than the one saved before Cylinder's write.
+static void CylinderDebugCheckForeignWrites(CylinderEntry *entry, CylinderDirtyFlags flags)
+{
+    if (!CYLINDER_DEBUG_ENABLED || !entry->layer) return;
+    if ((flags & CylinderDirtyTransform) && !CylinderTransformsNearlyEqual(entry->layer.transform, entry->writtenTransform) &&
+        CylinderDebugOnce(entry, CylinderDebugLoggedForeignTransform)) {
+        CylinderDebugLog(@"[release] transform changed by someone else, kept: now {%@} cylinder wrote {%@} saved {%@} on %@",
+                         CylinderDebugDescribeTransform(entry->layer.transform), CylinderDebugDescribeTransform(entry->writtenTransform),
+                         CylinderDebugDescribeTransform(entry->savedTransform), CylinderDebugEntryName(entry));
+    }
+    if ((flags & CylinderDirtyAlpha) && !CylinderNearlyEqual(entry->view.alpha, entry->writtenAlpha) &&
+        CylinderDebugOnce(entry, CylinderDebugLoggedForeignAlpha)) {
+        CylinderDebugLog(@"[release] alpha changed by someone else, kept: now %.3f cylinder wrote %.3f saved %.3f on %@",
+                         entry->view.alpha, entry->writtenAlpha, entry->savedAlpha, CylinderDebugEntryName(entry));
+    }
+    if ((flags & CylinderDirtyPosition) && (!CylinderNearlyEqual(entry->layer.position.x, entry->writtenPosition.x) ||
+                                            !CylinderNearlyEqual(entry->layer.position.y, entry->writtenPosition.y)) &&
+        CylinderDebugOnce(entry, CylinderDebugLoggedForeignPosition)) {
+        CylinderDebugLog(@"[release] position changed by someone else, kept: now %@ cylinder wrote %@ saved %@ on %@",
+                         NSStringFromCGPoint(entry->layer.position), NSStringFromCGPoint(entry->writtenPosition),
+                         NSStringFromCGPoint(entry->savedPosition), CylinderDebugEntryName(entry));
+    }
+}
+
 static void CylinderEntryRestore(CylinderEntry *entry, CylinderDirtyFlags flags)
 {
     flags &= entry->dirty;
     entry->touched &= ~flags;
     if (!flags) return;
+    CylinderDebugCheckForeignWrites(entry, flags);
 
     CylinderEntryReleaseChangedProperties(entry);
     flags &= entry->dirty;
@@ -168,6 +235,11 @@ void CylinderEntrySetTransform(CylinderEntry *entry, CATransform3D transform)
     if (!(entry->touched & CylinderDirtyTransform)) {
         if (!(entry->dirty & CylinderDirtyTransform)) {
             entry->savedTransform = entry->layer.transform;
+            if (CYLINDER_DEBUG_ENABLED && !CATransform3DIsIdentity(entry->savedTransform) && CylinderDebugOnce(entry, CylinderDebugLoggedTransform)) {
+                CylinderDebugLog(@"[capture] non-identity original transform {%@} on %@",
+                                 CylinderDebugDescribeTransform(entry->savedTransform), CylinderDebugEntryName(entry));
+            }
+            CylinderDebugCheckAnimations(entry, @"transform");
         }
         entry->touched |= CylinderDirtyTransform;
     }
@@ -187,6 +259,7 @@ void CylinderEntrySetPosition(CylinderEntry *entry, CGPoint position)
     if (!(entry->touched & CylinderDirtyPosition)) {
         if (!(entry->dirty & CylinderDirtyPosition)) {
             entry->savedPosition = entry->layer.position;
+            CylinderDebugCheckAnimations(entry, @"position");
         }
         entry->touched |= CylinderDirtyPosition;
     }
@@ -206,6 +279,10 @@ void CylinderEntrySetAlpha(CylinderEntry *entry, CGFloat alpha)
     if (!(entry->touched & CylinderDirtyAlpha)) {
         if (!(entry->dirty & CylinderDirtyAlpha)) {
             entry->savedAlpha = entry->view.alpha;
+            if (CYLINDER_DEBUG_ENABLED && entry->savedAlpha < 0.999 && CylinderDebugOnce(entry, CylinderDebugLoggedAlpha)) {
+                CylinderDebugLog(@"[capture] original alpha %.3f on %@", entry->savedAlpha, CylinderDebugEntryName(entry));
+            }
+            CylinderDebugCheckAnimations(entry, @"alpha");
         }
         entry->touched |= CylinderDirtyAlpha;
     }
@@ -233,7 +310,10 @@ static inline void CylinderEntryBeginFrame(CylinderEntry *entry)
 {
     entry->touched = 0;
     entry->hasCachedFrame = NO;
-    if (entry->dirty) CylinderEntryReleaseChangedProperties(entry);
+    if (entry->dirty) {
+        CylinderDebugCheckForeignWrites(entry, entry->dirty);
+        CylinderEntryReleaseChangedProperties(entry);
+    }
 }
 
 static inline void CylinderEntryFinishFrame(CylinderEntry *entry)
@@ -257,6 +337,7 @@ static void CylinderEntryAttach(CylinderEntry *entry, UIView *view, CylinderPage
     entry->viewHandle = (CylinderHandle){CylinderHandleKindView, entry};
     entry->layerHandle = (CylinderHandle){CylinderHandleKindLayer, entry};
     entry->antialiased = NO;
+    entry->debugLogged = 0;
 }
 
 /// Core Animation draws a tilted or rotated layer's edges aliased unless the layer allows antialiasing, and
@@ -335,6 +416,9 @@ void CylinderEntryLoadGridCoordinate(CylinderEntry *entry)
     } else {
         context = [self new];
     }
+    CylinderDebugLog(@"[context] attach %@ window=%d transform={%@} alpha=%.3f (active contexts: %lu)", CylinderDebugDescribeView(page),
+                     page.window != nil, CylinderDebugDescribeTransform(page.layer.transform), page.alpha,
+                     (unsigned long)CylinderActiveContexts.count + 1);
 
     [context attachPage:page];
     [CylinderActiveContexts addObject:context];
@@ -345,6 +429,9 @@ void CylinderEntryLoadGridCoordinate(CylinderEntry *entry)
 {
     for (CylinderPageContext *context in CylinderActiveContexts) {
         if (context.lastFrame == frame) continue;
+#ifdef CYLINDER_SIMJECT
+        if (CylinderHarnessKeepOffRangePages) continue;
+#endif
         [context restoreLayout];
     }
 }
@@ -353,6 +440,7 @@ void CylinderEntryLoadGridCoordinate(CylinderEntry *entry)
 {
     CylinderPageContext *context = [self existingContextForPage:page];
     if (!context) return NO;
+    CylinderDebugLog(@"[context] SpringBoard lays out %@ mid-session, restoring and releasing it", CylinderDebugDescribeView(page));
     [context restore];
     [CylinderActiveContexts removeObjectIdenticalTo:context];
     [CylinderIdleContexts addObject:context];
@@ -361,6 +449,7 @@ void CylinderEntryLoadGridCoordinate(CylinderEntry *entry)
 
 + (void)restoreAllContexts:(NSMutableArray<SBIconListView *> *)pages
 {
+    if (CylinderActiveContexts.count) CylinderDebugLog(@"[context] restoring %lu active contexts", (unsigned long)CylinderActiveContexts.count);
     for (CylinderPageContext *context in CylinderActiveContexts) {
         if (context->_retainedPage) [pages addObject:context->_retainedPage];
         [context restore];
@@ -399,10 +488,42 @@ void CylinderEntryLoadGridCoordinate(CylinderEntry *entry)
     _capacity = capacity;
 }
 
+#if CYLINDER_DEBUG_ENABLED
+/// The icon views a page adopted, listing those that are not at rest.
+- (void)logAdoptedIconViews:(NSArray<UIView *> *)iconViews first:(BOOL)firstAttach
+{
+    NSMutableString *unusual = [NSMutableString string];
+    for (UIView *iconView in iconViews) {
+        CALayer *layer = iconView.layer;
+        BOOL foreignSuperview = iconView.superview != _retainedPage;
+        BOOL transformed = !CATransform3DIsIdentity(layer.transform);
+        if (!foreignSuperview && !transformed && iconView.alpha >= 0.999 && !layer.animationKeys.count && !iconView.hidden) continue;
+        [unusual appendFormat:@"\n    %@ superview=%@ transform={%@} alpha=%.3f hidden=%d animations=%@", CylinderDebugDescribeView(iconView),
+                              NSStringFromClass(iconView.superview.class), CylinderDebugDescribeTransform(layer.transform), iconView.alpha,
+                              iconView.hidden, [layer.animationKeys componentsJoinedByString:@","] ?: @"none"];
+    }
+    CylinderDebugLog(@"[context] %@ icon views for %@: %lu%@", firstAttach ? @"adopted" : @"re-adopted (subviews changed)",
+                     CylinderDebugDescribeView(_retainedPage), (unsigned long)iconViews.count, unusual);
+}
+#endif
+
 - (void)prepareForFrame
 {
     _suspendedActions = CylinderSuspendActions();
     if (!_iconViews || _subviewsChanged) {
+#ifdef CYLINDER_SIMJECT
+        if (CylinderHarnessAuditIcons) {
+            // Icons flying in after an unlock sit in a container inside the page, so only views outside it count.
+            NSUInteger moved = 0;
+            for (NSUInteger index = 0; index < _count; index++) {
+                if (_entries[index].dirty && ![_entries[index].view isDescendantOfView:_retainedPage]) moved++;
+            }
+            if (moved) CylinderHarnessLogLine([NSString stringWithFormat:@"[CylinderAudit] page %p restores %lu views that already left it", _retainedPage, (unsigned long)moved]);
+        }
+#endif
+#if CYLINDER_DEBUG_ENABLED
+        BOOL firstAttach = !_iconViews;
+#endif
         // Undo the old layout's changes while its views are still retained, then adopt the new one.
         for (NSUInteger index = 0; index < _count; index++) CylinderEntryRestore(&_entries[index], CylinderDirtyAll);
         // The page enumerates its icon views wherever they are, including inside the container SpringBoard moves
@@ -426,6 +547,9 @@ void CylinderEntryLoadGridCoordinate(CylinderEntry *entry)
         if (_page.antialiased) [self antialiasEntry:&_page];
         [self keepStackingOfIconContainers];
 
+#if CYLINDER_DEBUG_ENABLED
+        [self logAdoptedIconViews:iconViews first:firstAttach];
+#endif
     }
 
     for (NSUInteger index = 0; index < _count; index++) CylinderEntryBeginFrame(&_entries[index]);
@@ -450,6 +574,7 @@ void CylinderEntryLoadGridCoordinate(CylinderEntry *entry)
 
 - (void)subviewWillLeave:(UIView *)subview
 {
+    CylinderDebugLog(@"[context] %@ leaves %@ mid-session", CylinderDebugDescribeView(subview), CylinderDebugDescribeView(_retainedPage));
     for (NSUInteger index = 0; index < _count; index++) {
         if (_entries[index].view != subview) continue;
         CylinderEntryRestore(&_entries[index], CylinderDirtyAll);
@@ -460,6 +585,7 @@ void CylinderEntryLoadGridCoordinate(CylinderEntry *entry)
 
 - (void)subviewDidJoin
 {
+    CylinderDebugLog(@"[context] subview joined %@ mid-session", CylinderDebugDescribeView(_retainedPage));
     _subviewsChanged = YES;
 }
 
@@ -468,6 +594,8 @@ void CylinderEntryLoadGridCoordinate(CylinderEntry *entry)
     for (CylinderPageContext *context in CylinderActiveContexts) {
         for (NSUInteger index = 0; index < context->_count; index++) {
             if (context->_entries[index].view != iconView) continue;
+            CylinderDebugLog(@"[context] %@ moves out of %@ mid-session", CylinderDebugDescribeView(iconView),
+                             NSStringFromClass(iconView.superview.class));
             // Undo the effect while the view is still where it was applied. Otherwise it carries the effect's
             // values to its next page, which saves them as that icon's originals.
             CylinderEntryRestore(&context->_entries[index], CylinderDirtyAll);

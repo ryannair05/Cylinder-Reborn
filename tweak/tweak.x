@@ -4,16 +4,27 @@
 #import "CylinderPageContext.h"
 #import "CylinderPageCoordinator.h"
 #import "CylinderTransitionCoordinator.h"
+#import "CylinderDebug.h"
 
 #import <objc/runtime.h>
 
 static BOOL _enabled;
+
+#ifdef CYLINDER_SIMJECT
+extern BOOL CylinderHarnessDisableChurn;
+#endif
 
 /// Each change below undoes part of the page's effect, which the next commit would otherwise show unanimated
 /// for as long as no scroll frame arrives, such as when a fly-in ends under a finger held still.
 %hook SBIconListView
 - (void)willRemoveSubview:(UIView *)subview
 {
+#ifdef CYLINDER_SIMJECT
+    if (CylinderHarnessDisableChurn) {
+        %orig;
+        return;
+    }
+#endif
     CylinderPageContext *context = [CylinderPageContext existingContextForPage:self];
     [context subviewWillLeave:subview];
     if (context) CylinderActiveFolderScrollNeedsReapply();
@@ -23,6 +34,9 @@ static BOOL _enabled;
 - (void)didAddSubview:(UIView *)subview
 {
     %orig;
+#ifdef CYLINDER_SIMJECT
+    if (CylinderHarnessDisableChurn) return;
+#endif
     CylinderPageContext *context = [CylinderPageContext existingContextForPage:self];
     [context subviewDidJoin];
     if (context) CylinderActiveFolderScrollNeedsReapply();
@@ -56,7 +70,10 @@ static BOOL CylinderPagesSideways(UIScrollView *scrollView)
     if (!_enabled || !CylinderPagesSideways(scrollView)) return;
 
     _enabled = CylinderHandleFolderScroll(self, scrollView);
-    if (!_enabled) CylinderFinishActiveFolderScroll();
+    if (!_enabled) {
+        CylinderDebugLog(@"[prefs] every script failed, Cylinder disabled until settings change");
+        CylinderFinishActiveFolderScroll("every script failed");
+    }
 }
 %end
 
@@ -71,11 +88,14 @@ static BOOL CylinderPagesSideways(UIScrollView *scrollView)
                                 options:(SBIconViewCrossfadeOptions)options
 {
     %orig;
+    CylinderDebugLog(@"[transition] prepareToCrossfadeImageWithView options=0x%lx icon=%@ crossfadeView=%@ %@",
+                     (unsigned long)options, CylinderDebugDescribeView(self), NSStringFromClass(view.class), CylinderDebugSessionDescription());
     if (options & SBIconViewCrossfadeOptionMasksCorners) CylinderTransitionPrepared(self);
 }
 
 - (void)cleanupAfterCrossfade
 {
+    CylinderDebugLog(@"[transition] cleanupAfterCrossfade %@", CylinderDebugDescribeView(self));
     CylinderTransitionWillCleanup(self);
     %orig;
 }
@@ -84,6 +104,7 @@ static BOOL CylinderPagesSideways(UIScrollView *scrollView)
 %hook SBFluidSwitcherViewController
 - (void)_temporarilyHideMatchMovedZoomDownAnimationViewAnimated:(BOOL)animated
 {
+    CylinderDebugLog(@"[transition] _temporarilyHideMatchMovedZoomDownAnimationViewAnimated:%d", animated);
     CylinderTransitionWillBeHiddenBySpringBoard();
     %orig;
 }
@@ -126,7 +147,7 @@ static BOOL CylinderPagesSideways(UIScrollView *scrollView)
 
 static void loadPrefs(void)
 {
-    CylinderFinishActiveFolderScroll();
+    CylinderFinishActiveFolderScroll("preferences loaded");
     NSUserDefaults *settings = [[NSUserDefaults alloc] initWithSuiteName:@"com.ryannair05.cylinder"];
     [settings registerDefaults:@{
         PrefsEnabledKey: @YES,
@@ -143,8 +164,14 @@ static void loadPrefs(void)
     {
         BOOL random = [settings boolForKey:PrefsRandomizedKey];
         NSArray *effects = [settings arrayForKey:PrefsEffectKey];
+#ifdef CYLINDER_SIMJECT
+        NSLog(@"[CylinderSimject] initializing Lua with effects: %@; randomized: %@", effects, random ? @"YES" : @"NO");
+#endif
         _enabled = init_lua(effects, random);
     }
+    CylinderDebugLog(@"[prefs] enabled=%d randomized=%d effects=%@ -> running=%d",
+                     [settings boolForKey:PrefsEnabledKey], [settings boolForKey:PrefsRandomizedKey],
+                     [[settings arrayForKey:PrefsEffectKey] valueForKey:PrefsEffectKey], _enabled);
 }
 
 static void CylinderPreferencesChanged(__unused CFNotificationCenterRef center,
@@ -162,11 +189,17 @@ static void CylinderPreferencesChanged(__unused CFNotificationCenterRef center,
 -(void)applicationDidFinishLaunching:(id)application 
 {
     %orig;
+    CylinderDebugDidFinishLaunching();
     loadPrefs();
+#ifdef CYLINDER_SIMJECT
+    NSLog(@"[CylinderSimject] SpringBoard finished launching; Cylinder is enabled: %@", _enabled ? @"YES" : @"NO");
+#endif
+    CylinderDebugScanPages(@"after launch", YES);
 }
 %end
 
 %ctor{
+    CylinderDebugInstall();
     %init;
 
     if (@available(iOS 13, *)) {

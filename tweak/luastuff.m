@@ -3,7 +3,10 @@
 #import <sys/stat.h>
 #import "../lua/lualib.h"
 #import "lua_UIView.h"
+#import "CylinderDebug.h"
+#if !TARGET_OS_SIMULATOR
 #import <libroot.h>
+#endif
 
 static lua_State *state;
 
@@ -18,6 +21,7 @@ static BOOL randomized;
 static void write_log(const char *file, const char *message)
 {
     os_log(OS_LOG_DEFAULT, "Cylinder %{public}s: %{public}s", file, message);
+    CylinderDebugLog(@"[lua %s] %s", file, message);
 
     mkdir(CYLINDER_LOG_DIR, 0755);
     char path[PATH_MAX];
@@ -69,13 +73,18 @@ static int l_print(lua_State *L)
     return 0;
 }
 
-/// Writes the path of a file in one of /Library/Cylinder's folders into `out`, which holds PATH_MAX bytes. libroot
-/// resolves the jailbreak root on rootful, rootless and roothide.
+/// Writes the path of a file in one of /Library/Cylinder's folders into `out`, which holds PATH_MAX bytes. libroot resolves the jailbreak root on rootful, rootless and roothide; simulator
+/// builds read the copy in the simulator's data directory.
 static const char *script_path(char *out, const char *folder, const char *file)
 {
     char relative[PATH_MAX];
     snprintf(relative, sizeof(relative), "/Library/Cylinder/%s/%s", folder, file);
+#if TARGET_OS_SIMULATOR
+    snprintf(out, PATH_MAX, "%s%s", NSHomeDirectory().fileSystemRepresentation, relative);
+    return out;
+#else
     return libroot_dyn_jbrootpath(relative, out);
+#endif
 }
 
 /// `dofile` and `loadfile` for one script: paths start at its folder. The upvalues are Lua's own function and the folder.
@@ -157,6 +166,11 @@ static lua_State *create_state(void)
     // the pattern generational collection is built for. Lua 5.5 also runs its major collections
     // incrementally, so a full collection cannot stall one frame.
     lua_gc(L, LUA_GCGEN);
+
+#ifdef CYLINDER_SIMJECT
+    // Deterministic randomness lets the simulator harness compare renders across builds.
+    luaL_dostring(L, "math.randomseed(1)");
+#endif
 
     lua_pushcfunction(L, l_print);
     lua_setglobal(L, "print");

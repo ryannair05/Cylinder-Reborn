@@ -1,9 +1,16 @@
 #import "CylinderTransitionCoordinator.h"
 
 #import "tweak.h"
+#import "CylinderDebug.h"
 
 #import <QuartzCore/QuartzCore.h>
 #import <UIKit/UIKit.h>
+
+#ifdef CYLINDER_SIMJECT
+extern BOOL CylinderHarnessDisableHandoff;
+extern BOOL CylinderHarnessDisableSpringBoardHide;
+void CylinderHarnessLogLine(NSString *line);
+#endif
 
 // A flight only begins in TransitionHooks, which need iOS 14, so nothing here checks for older versions.
 #pragma clang diagnostic ignored "-Wunguarded-availability-new"
@@ -211,6 +218,10 @@ static BOOL CylinderLayerIsAnimating(CALayer *layer, int depth)
     CALayer *layer = _layer;
     if (!layer) return;
     _layer = nil;
+#ifdef CYLINDER_SIMJECT
+    CylinderHarnessLogLine([NSString stringWithFormat:@"[CylinderTx] handBack opacity %.2f -> %@", layer.opacity,
+                            _restoresOpacity ? [NSString stringWithFormat:@"%.2f", _opacity] : @"left to SpringBoard"]);
+#endif
 
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
@@ -262,6 +273,7 @@ static void CylinderReleaseSteering(void)
 static void CylinderTakeLayer(CALayer *layer)
 {
     if (CylinderSteeredLayer == layer) return;
+    CylinderDebugLog(@"[transition] steering layer %@<%p> (delegate %@)", NSStringFromClass(layer.class), layer, NSStringFromClass([layer.delegate class]));
     CylinderReleaseSteering();
     [CylinderHandBack finish];
     CylinderHandBack = nil;
@@ -282,6 +294,7 @@ static void CylinderTransitionBegin(SBIcon *icon, UIView *flyingView, BOOL folde
 
 void CylinderTransitionPrepared(SBIconView *iconView)
 {
+    CylinderDebugLog(@"[transition] prepared flying icon %@ (previous icon still set: %d)", CylinderDebugDescribeView(iconView), CylinderTransitionIcon != nil);
     CylinderTransitionBegin(iconView.icon, iconView, NO);
 }
 
@@ -289,6 +302,11 @@ void CylinderTransitionFolderPrepared(SBFolderIconZoomAnimator *animator)
 {
     SBIconView *iconView = animator.targetIconView;
     UIView *folderView = animator.defaultTargetIconContainerView;
+#ifdef CYLINDER_SIMJECT
+    CylinderHarnessLogLine([NSString stringWithFormat:@"[CylinderTx] folder zoom prepared folderView=%@ icon=%@", folderView, iconView]);
+#endif
+    CylinderDebugLog(@"[transition] prepared folder zoom %@ into %@ (previous icon still set: %d)", CylinderDebugDescribeView(folderView),
+                     CylinderDebugDescribeView(iconView), CylinderTransitionIcon != nil);
     if (!iconView.icon || !folderView) return;
     CylinderTransitionBegin(iconView.icon, folderView, YES);
 }
@@ -296,6 +314,7 @@ void CylinderTransitionFolderPrepared(SBFolderIconZoomAnimator *animator)
 static void CylinderTransitionFlightWillEnd(UIView *flyingView)
 {
     if (!flyingView || CylinderFlyingView != flyingView) {
+        CylinderDebugLog(@"[transition] cleanup for %@ ignored, tracking %@", CylinderDebugDescribeView(flyingView), CylinderDebugDescribeView(CylinderFlyingView));
         return;
     }
 
@@ -304,6 +323,8 @@ static void CylinderTransitionFlightWillEnd(UIView *flyingView)
     CylinderMatchMove match;
     CALayer *layer = CylinderSteeredLayer;
     if (!layer && CylinderFindMatchMove(flyingView.layer, nil, NO, &match)) layer = match.layer;
+    CylinderDebugLog(@"[transition] cleanup %@ hidden=%d settledElsewhere=%d steered=%d", CylinderDebugDescribeView(flyingView),
+                     CylinderFlightHidden, settledElsewhere, CylinderSteeredLayer != nil);
     if ((CylinderFlightHidden || settledElsewhere) && layer) {
         CylinderTakeLayer(layer);
         CylinderHandBack = [[CylinderPendingHandBack alloc] initWithLayer:layer
@@ -333,6 +354,12 @@ void CylinderTransitionFolderWillCleanup(SBFolderIconZoomAnimator *animator)
 
 void CylinderTransitionWillBeHiddenBySpringBoard(void)
 {
+    CylinderDebugLog(@"[transition] SpringBoard hides the zoom-down view, steered=%d", CylinderSteeredLayer != nil);
+#ifdef CYLINDER_SIMJECT
+    CylinderHarnessLogLine([NSString stringWithFormat:@"[CylinderTx] springBoardWillHide steered=%d pending=%d hidden=%d",
+                            CylinderSteeredLayer != nil, CylinderHandBack != nil, CylinderFlightHidden]);
+    if (CylinderHarnessDisableSpringBoardHide) return;
+#endif
     [CylinderHandBack leaveOpacity];
     // The switcher hides its own zoom-down view, which only an app's flight uses; a folder closing on the
     // same Home press keeps its flight.
@@ -357,6 +384,9 @@ void CylinderTransitionWillBeHiddenBySpringBoard(void)
 SBIconView *CylinderTransitionTargetOnPage(SBIconListView *listView)
 {
     if (!CylinderTransitionIcon) return nil;
+#ifdef CYLINDER_SIMJECT
+    if (CylinderHarnessDisableHandoff) return nil;
+#endif
 
     UIView *flyingView = CylinderFlyingView;
     SBIconView *targetIconView = [listView displayedIconViewForIcon:CylinderTransitionIcon];
@@ -371,6 +401,12 @@ void CylinderTransitionCaptureBaseline(SBIconView *iconView, CGFloat pageOffsetX
     CylinderTargetPageOffsetX = pageOffsetX;
     CylinderBaselineToScreen = CylinderLayerToScreen(iconView.layer);
     CylinderHasMatchMove = CylinderFindMatchMove(CylinderFlyingView.layer, iconView.layer, CylinderFlightIsFolder, &CylinderActiveMatchMove);
+#ifdef CYLINDER_SIMJECT
+    if (CylinderFlightIsFolder) {
+        CylinderHarnessLogLine([NSString stringWithFormat:@"[CylinderTx] folder baseline icon=%p matchMove=%d layer=%@ source=%@",
+                                iconView, CylinderHasMatchMove, CylinderActiveMatchMove.layer.delegate, CylinderActiveMatchMove.source.delegate]);
+    }
+#endif
     if (CylinderHasMatchMove && CylinderActiveMatchMove.source != iconView.layer) {
         CylinderSourceBaselineToScreen = CylinderLayerToScreen(CylinderActiveMatchMove.source);
     } else {
@@ -480,6 +516,7 @@ static void CylinderTransitionHideIfTargetIsGone(void)
     }
 
     if (!visible) {
+        if (!CylinderFlightHidden) CylinderDebugLog(@"[transition] target icon off screen, hiding flight %@", CylinderDebugDescribeView(source));
         CylinderTakeLayer(match.layer);
         match.layer.opacity = 0;
         CylinderFlightHidden = YES;

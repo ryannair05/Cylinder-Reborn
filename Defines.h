@@ -1,5 +1,7 @@
 #import <UIKit/UIKit.h>
+#if !TARGET_OS_SIMULATOR
 #import <substrate.h>
+#endif
 
 #define PrefsEffectKey          @"effect"
 #define PrefsEffectDirKey       @"effectFolder"

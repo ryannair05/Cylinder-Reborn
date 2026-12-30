@@ -28,12 +28,25 @@ ifneq ($(ROOTFUL),1)
 export ADDITIONAL_CFLAGS += -fno-ptrauth-objc-class-ro
 endif
 
+ifneq ($(CYLINDER_SIMJECT),)
+export ADDITIONAL_CFLAGS += -DCYLINDER_SIMJECT=1
+endif
+
+# `make package CYLINDER_DEBUG=1` logs what Cylinder and SpringBoard do (tweak/CylinderDebug.h). It slows scrolling.
+ifneq ($(CYLINDER_DEBUG),)
+export ADDITIONAL_CFLAGS += -DCYLINDER_DEBUG=1
+endif
+
 include $(THEOS)/makefiles/common.mk
 
 TWEAK_NAME = Cylinder
-Cylinder_FILES = tweak/tweak.x $(wildcard tweak/*.m) lua/onelua.c
+Cylinder_FILES = tweak/tweak.x $(filter-out tweak/CylinderSimHarness.m,$(wildcard tweak/*.m)) lua/onelua.c
 # MAKE_LIB leaves out the standalone interpreter's main().
 lua/onelua.c_CFLAGS = -DMAKE_LIB -O2
+
+ifneq ($(CYLINDER_SIMJECT),)
+Cylinder_FILES += tweak/CylinderSimHarness.m
+endif
 
 include $(THEOS_MAKE_PATH)/tweak.mk
 
@@ -44,4 +57,12 @@ include $(THEOS_MAKE_PATH)/aggregate.mk
 
 internal-stage::
 	$(ECHO_NOTHING)mkdir -p $(THEOS_STAGING_DIR)/Library/Cylinder/$(ECHO_END)
-	$(ECHO_NOTHING)rsync -a --exclude .DS_Store scripts/ $(THEOS_STAGING_DIR)/Library/Cylinder/$(ECHO_END)
+	$(ECHO_NOTHING)rsync -a --exclude .DS_Store --exclude run-simject.sh scripts/ $(THEOS_STAGING_DIR)/Library/Cylinder/$(ECHO_END)
+
+.PHONY: simject test
+simject:
+	./scripts/run-simject.sh
+
+test:
+	./tests/run.sh
+
